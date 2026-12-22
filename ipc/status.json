@@ -1,0 +1,9 @@
+{
+  "state": "blocked suspended",
+  "turn": 5,
+  "command": "notify",
+  "command_id": 79,
+  "message": "BLOCKED SUSPENDED (Chat window not found. Re-calibrate with Ctrl+Alt+C.) — Ctrl+Alt+S to resume, or copy reply + Ctrl+Alt+M.",
+  "updated_at": "2026-12-23T01:39:54",
+  "source": "python"
+}

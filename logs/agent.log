@@ -1,0 +1,114 @@
+[2026-12-22T21:32:28] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-22T21:32:28] [INFO] [enter] first_run=True | trigger hotkey in bridge.ahk
+[2026-12-22T21:32:28] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T21:32:48] [INFO] [enter] Captured enter context: {'hwnd': 131640, 'title': 'AI Local Python Execution - Google Gemini — S — Mozilla Firefox', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T21:32:48'}
+[2026-12-22T21:33:15] [INFO] [ready] Response captured -> process.
+[2026-12-22T21:33:15] [INFO] [process] Model thought: Resume after user pause and scroll_settle_ms fix. Inspect workspace, verify earlier file/read edge cases, and run read-only inspection of G:/Agent configs, bridge.ahk, logs, and AutoHotkey executable path.
+[2026-12-22T21:33:15] [INFO] [process] Executing 6 tool call(s)...
+[2026-12-22T21:33:17] [INFO] [process]   [c1] list_dir -> ok=True
+[2026-12-22T21:33:17] [INFO] [process]   [c2] read_file -> ok=True
+[2026-12-22T21:33:17] [INFO] [process]   [c3] read_file -> ok=True
+[2026-12-22T21:33:17] [INFO] [process]   [c4] write_file -> ok=True
+[2026-12-22T21:33:17] [INFO] [process]   [c5] run_command -> ok=True
+[2026-12-22T21:33:17] [INFO] [process]   [c6] run_command -> ok=True
+[2026-12-22T21:35:01] [INFO] [process] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T21:35:01] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T21:35:19] [INFO] [enter] Captured enter context: {'hwnd': 131640, 'title': 'AI Local Python Execution - Google Gemini — S — Mozilla Firefox', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T21:35:19'}
+[2026-12-22T21:35:47] [INFO] [ready] Response captured -> process.
+[2026-12-22T21:35:47] [INFO] [process] Model thought: Inspect unique Python/AutoHotkey processes, actual WaitForGenerationDone definition, settings.json ahk section, calibration, session, and recent agent.log lines without exceeding 6000-char stdout limit.
+[2026-12-22T21:35:47] [INFO] [process] Executing 2 tool call(s)...
+[2026-12-22T21:35:49] [INFO] [process]   [c1] write_file -> ok=True
+[2026-12-22T21:35:49] [INFO] [process]   [c2] run_command -> ok=True
+[2026-12-22T21:36:41] [INFO] [process] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T21:36:41] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T21:41:10] [INFO] [enter] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T21:41:10] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T21:42:43] [INFO] [enter] Captured enter context: {'hwnd': 920418, 'title': 'Connection Test - Google Gemini — S — Mozilla Firefox Private Browsing', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T21:42:42'}
+[2026-12-22T21:42:58] [INFO] [ready] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T21:42:58] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T21:44:16] [INFO] [enter] Captured enter context: {'hwnd': 131640, 'title': 'AI Local Python Execution - Google Gemini — S — Mozilla Firefox', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T21:44:16'}
+[2026-12-22T21:44:43] [ERROR] [ready] Initial send/capture failed: Copy button did not populate clipboard.
+[2026-12-22T21:44:43] [INFO] [blocked suspended] BLOCKED SUSPENDED: Check logs\agent.log and ipc\outgoing.txt, fix issue, then press Trigger.
+[2026-12-22T21:45:43] [ERROR] [blocked suspended] Send/capture failed on resume: Copy button did not populate clipboard.
+[2026-12-22T21:45:43] [INFO] [blocked suspended] BLOCKED SUSPENDED: Check logs\agent.log and ipc\outgoing.txt, fix issue, then press Trigger.
+[2026-12-22T22:26:16] [INFO] [blocked suspended] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T22:26:16] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T22:26:35] [INFO] [enter] Captured enter context: {'hwnd': 131640, 'title': 'AI Local Python Execution - Google Gemini — S — Mozilla Firefox', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T22:26:35'}
+[2026-12-22T22:26:45] [INFO] [ready] Response captured -> process.
+[2026-12-22T22:26:45] [WARN] [process] Protocol/JSON error (1/3): JSON parse error: Expecting value (line 1, col 1)
+[2026-12-22T22:27:00] [INFO] [process] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T22:27:00] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:06:03] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-22T23:06:03] [INFO] [enter] first_run=True | trigger hotkey in bridge.ahk
+[2026-12-22T23:06:03] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:06:29] [INFO] [enter] Captured enter context: {'hwnd': 920418, 'title': 'Friendly Greeting - Google Gemini — S — Mozilla Firefox Private Browsing', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T23:06:29'}
+[2026-12-22T23:06:46] [INFO] [ready] Response captured -> process.
+[2026-12-22T23:06:46] [WARN] [process] Protocol/JSON error (1/3): JSON parse error: Expecting property name enclosed in double quotes (line 5, col 52)
+[2026-12-22T23:06:47] [INFO] [process] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T23:06:48] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:06:51] [INFO] [enter] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T23:06:51] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:19:11] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-22T23:19:11] [INFO] [enter] first_run=True | trigger hotkey in bridge.ahk
+[2026-12-22T23:19:11] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:20:03] [INFO] [enter] Captured enter context: {'hwnd': 920418, 'title': 'Friendly Greeting - Google Gemini — S — Mozilla Firefox Private Browsing', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T23:20:02'}
+[2026-12-22T23:20:13] [INFO] [ready] Response captured -> process.
+[2026-12-22T23:20:13] [INFO] [process] Model thought: Write launch_agent.bat and verify encoding/line endings/syntax via Python.
+[2026-12-22T23:20:13] [INFO] [process] Executing 2 tool call(s)...
+[2026-12-22T23:20:13] [INFO] [process]   [c1] write_file -> ok=True
+[2026-12-22T23:20:13] [INFO] [process]   [c2] run_command -> ok=True
+[2026-12-22T23:20:26] [INFO] [process] Model thought: Verified launch_agent.bat is pure ASCII, UTF-8 without BOM, CRLF-only, and clean batch syntax. Calling finish.
+[2026-12-22T23:20:26] [INFO] [process] Executing 1 tool call(s)...
+[2026-12-22T23:20:26] [INFO] [process]   [c1] finish -> ok=True
+[2026-12-22T23:20:26] [INFO] [process] Model called finish: Created and verified launch_agent.bat in G:\Agent\workspace\launch_agent.bat (pure ASCII, no UTF-8 BOM, CRLF line endings). It checks required AHK/Python paths, supports --fresh to delete G:\Agent\state\session.json, starts AutoHotkey64.exe with bridge.ahk, waits 1 second, and opens a titled cmd /k window running main.py from G:\Agent. Move it to G:\Agent\launch_agent.bat and run `launch_agent.bat` or `launch_agent.bat --fresh`.
+[2026-12-22T23:20:26] [INFO] [exit] Done. Created and verified launch_agent.bat in G:\Agent\workspace\launch_agent.bat (pure ASCII, no UTF-8 BOM, CRLF line endings). It checks required AHK/Python paths, supports --fresh to delete G:\Agent\state\session.json, starts AutoHotkey64.exe with bridge.ahk, waits 1 second, and opens a titled cmd /k window running main.py from G:\Agent. Move it to G:\Agent\launch_agent.bat and run `launch_agent.bat` or `launch_agent.bat --fresh`.
+[2026-12-22T23:20:26] [INFO] [exit] Note: Delete state\session.json (or set first_run=true) when starting a brand-new chat.
+[2026-12-22T23:46:27] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-22T23:46:27] [INFO] [enter] first_run=True | trigger hotkey in bridge.ahk
+[2026-12-22T23:46:27] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:49:39] [INFO] [enter] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T23:49:40] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-22T23:49:45] [INFO] [enter] Captured enter context: {'hwnd': 920418, 'title': 'Friendly Greeting - Google Gemini — S — Mozilla Firefox Private Browsing', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-22T23:49:45'}
+[2026-12-22T23:49:51] [INFO] [ready] Response captured -> process.
+[2026-12-22T23:49:51] [WARN] [process] Protocol/JSON error (1/3): JSON parse error: Expecting value (line 1, col 1)
+[2026-12-22T23:49:59] [INFO] [process] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-22T23:49:59] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-23T01:29:45] [INFO] [enter] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-23T01:29:45] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-23T01:30:37] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-23T01:30:37] [INFO] [enter] first_run=False | trigger hotkey in bridge.ahk
+[2026-12-23T01:30:37] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-23T01:30:42] [WARN] [enter] Ignored Ctrl+Alt+M in 'enter' state.
+[2026-12-23T01:31:03] [INFO] [enter] Captured enter context: {'hwnd': 920418, 'title': 'Friendly Greeting - Google Gemini — S — Mozilla Firefox Private Browsing', 'process': 'firefox.exe', 'keyword_match': '', 'captured_at': '2026-12-23T01:31:02'}
+[2026-12-23T01:31:13] [INFO] [ready] Restart hotkey received from AHK. Resetting error counters -> enter.
+[2026-12-23T01:31:13] [INFO] [enter] ENTER: Focus the target window (context source) and press your Trigger hotkey.
+[2026-12-23T01:31:20] [WARN] [enter] Ignored Ctrl+Alt+M in 'enter' state.
+[2026-12-23T01:34:28] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-23T01:34:28] [INFO] [enter] first_run=False | trigger hotkey in bridge.ahk
+[2026-12-23T01:34:28] [INFO] [enter] ENTER: Focus target window + Ctrl+Alt+S, or copy a reply + Ctrl+Alt+M to jump straight to process.
+[2026-12-23T01:34:35] [INFO] [enter] Manual capture received from enter -> process.
+[2026-12-23T01:34:35] [INFO] [process] Model thought: Run cmd tree /f to list all existing files and folders in workspace.
+[2026-12-23T01:34:35] [INFO] [process] Executing 1 tool call(s)...
+[2026-12-23T01:34:35] [INFO] [process]   [c1] run_command -> ok=True
+[2026-12-23T01:34:43] [INFO] [process] Model thought: tree /f output received; finish task.
+[2026-12-23T01:34:43] [INFO] [process] Executing 1 tool call(s)...
+[2026-12-23T01:34:43] [INFO] [process]   [c1] finish -> ok=True
+[2026-12-23T01:34:43] [INFO] [process] Model called finish: Ran tree /f and listed all existing files and folders under G:\Agent\workspace, including stress_work and nested\a\b\c\deep.txt.
+[2026-12-23T01:34:43] [INFO] [exit] Done. Ran tree /f and listed all existing files and folders under G:\Agent\workspace, including stress_work and nested\a\b\c\deep.txt.
+[2026-12-23T01:34:43] [INFO] [exit] Note: Delete state\session.json (or set first_run=true) when starting a brand-new chat.
+[2026-12-23T01:36:48] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-23T01:36:48] [INFO] [enter] first_run=False | trigger hotkey in bridge.ahk
+[2026-12-23T01:36:48] [INFO] [enter] ENTER: Focus target window + Ctrl+Alt+S, or copy a reply + Ctrl+Alt+M to jump straight to process.
+[2026-12-23T01:36:52] [INFO] [enter] Manual capture received from enter -> process.
+[2026-12-23T01:36:52] [INFO] [process] Model thought: Create test.txt containing test_file using write_file.
+[2026-12-23T01:36:52] [INFO] [process] Executing 1 tool call(s)...
+[2026-12-23T01:36:52] [INFO] [process]   [c1] write_file -> ok=True
+[2026-12-23T01:39:27] [INFO] [enter] Agent orchestrator started. Workspace root: G:\Agent\workspace
+[2026-12-23T01:39:27] [INFO] [enter] first_run=False | trigger hotkey in bridge.ahk
+[2026-12-23T01:39:27] [INFO] [enter] ENTER: Focus target window + Ctrl+Alt+S, or copy a reply + Ctrl+Alt+M to jump straight to process.
+[2026-12-23T01:39:53] [INFO] [enter] Manual capture received from enter -> process.
+[2026-12-23T01:39:53] [INFO] [process] Model thought: Create a comprehensive, GitHub-ready README.md in the workspace root covering setup, hotkeys, calibration, architecture, tools, configuration, troubleshooting, and safety.
+[2026-12-23T01:39:53] [INFO] [process] Executing 1 tool call(s)...
+[2026-12-23T01:39:53] [INFO] [process]   [c1] write_file -> ok=True
+[2026-12-23T01:39:54] [ERROR] [process] Send/capture failed: Chat window not found. Re-calibrate with Ctrl+Alt+C.
+[2026-12-23T01:39:54] [INFO] [blocked suspended] BLOCKED SUSPENDED (Chat window not found. Re-calibrate with Ctrl+Alt+C.) — Ctrl+Alt+S to resume, or copy reply + Ctrl+Alt+M.

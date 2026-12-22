@@ -1,0 +1,15 @@
+{
+  "first_run": false,
+  "state": "blocked suspended",
+  "turn": 5,
+  "last_command_id": 79,
+  "consecutive_errors": 0,
+  "last_error_signature": "",
+  "enter_context": {
+    "hwnd": 920418,
+    "title": "Friendly Greeting - Google Gemini — S — Mozilla Firefox Private Browsing",
+    "process": "firefox.exe",
+    "keyword_match": "",
+    "captured_at": "2026-12-23T01:31:02"
+  }
+}

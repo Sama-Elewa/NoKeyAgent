@@ -1,0 +1,4 @@
+HEADERTEST
+non breaking
+Arabic: مرحبا بالعالم
+Symbols: αβγ — €

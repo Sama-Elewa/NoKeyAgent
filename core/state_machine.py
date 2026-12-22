@@ -1,0 +1,616 @@
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from core.sandbox import WorkspaceSandbox
+from core.sanitizer import (
+    atomic_write_json,
+    atomic_write_text,
+    parse_model_json,
+    safe_read_json,
+    safe_read_text,
+)
+from core.tools import ToolDispatcher, validate_response_payload
+
+
+class State(str, Enum):
+    ENTER = "enter"
+    READY = "ready"
+    READY_SUSPENDED = "ready suspended"
+    PROCESS = "process"
+    BLOCKED_WAITING = "blocked waiting"
+    BLOCKED_SUSPENDED = "blocked suspended"
+    EXIT = "exit"
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class AgentStateMachine:
+    def __init__(self, settings: dict[str, Any]) -> None:
+        self.settings = settings
+        paths = settings["paths"]
+        self.limits = settings["limits"]
+        self.orch = settings["orchestrator"]
+        self.ahk_cfg = settings["ahk"]
+
+        self.ipc_dir = Path(paths["ipc_dir"])
+        self.state_dir = Path(paths["state_dir"])
+        self.log_file = Path(paths["log_file"])
+
+        self.prompt_init_path = self.ipc_dir / "prompt_init.txt"
+        self.task_path = self.ipc_dir / "task.txt"
+        self.outgoing_path = self.ipc_dir / "outgoing.txt"
+        self.incoming_path = self.ipc_dir / "incoming.json"
+        self.status_path = self.ipc_dir / "status.json"
+        self.ahk_event_path = self.ipc_dir / "ahk_event.json"
+        self.session_path = self.state_dir / "session.json"
+
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        self.sandbox = WorkspaceSandbox(Path(paths["workspace_root"]))
+        self.dispatcher = ToolDispatcher(self.sandbox, self.limits)
+
+        self.poll_sec = max(0.05, float(self.orch.get("poll_interval_ms", 250)) / 1000.0)
+        self.capture_timeout_sec = float(self.orch.get("capture_timeout_sec", 240))
+
+        self.session = self._load_session()
+        self.state = State.ENTER
+        self._last_cmd_id = self._init_command_id()
+        self._last_block_reason = ""
+        self._clear_stale_ahk_event()
+
+    # ---------- Logging & persistence ----------
+
+    def log(self, level: str, msg: str) -> None:
+        line = f"[{_now_iso()}] [{level}] [{self.state.value}] {msg}"
+        print(line, flush=True)
+        try:
+            with self.log_file.open("a", encoding="utf-8", newline="\n") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def _load_session(self) -> dict[str, Any]:
+        default = {
+            "first_run": True,
+            "state": State.ENTER.value,
+            "turn": 0,
+            "last_command_id": 0,
+            "consecutive_errors": 0,
+            "last_error_signature": "",
+            "enter_context": {},
+        }
+        try:
+            loaded = safe_read_json(self.session_path, default=None)
+        except Exception as exc:
+            print(f"Warning: session.json unreadable ({exc}); resetting defaults.", flush=True)
+            loaded = None
+        if not isinstance(loaded, dict):
+            atomic_write_json(self.session_path, default)
+            return default
+        for k, v in default.items():
+            loaded.setdefault(k, v)
+        return loaded
+
+    def _save_session(self) -> None:
+        self.session["state"] = self.state.value
+        self.session["last_command_id"] = self._last_cmd_id
+        atomic_write_json(self.session_path, self.session)
+
+    def _mark_first_run_done(self) -> None:
+        if self.session.get("first_run", True):
+            self.session["first_run"] = False
+            self._save_session()
+
+    def _has_nonempty_incoming(self) -> bool:
+        if not self.incoming_path.exists():
+            return False
+        try:
+            return bool(safe_read_text(self.incoming_path).strip())
+        except Exception:
+            return False
+
+    def _init_command_id(self) -> int:
+        status_id = 0
+        try:
+            st = safe_read_json(self.status_path, default=None)
+            if isinstance(st, dict):
+                status_id = int(st.get("command_id", 0))
+        except Exception:
+            status_id = 0
+        return max(int(self.session.get("last_command_id", 0)), status_id)
+
+    def _clear_stale_ahk_event(self) -> None:
+        if self.ahk_event_path.exists():
+            try:
+                self.ahk_event_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # ---------- IPC helpers ----------
+
+    def _write_status(self, command: str, message: str = "", bump_id: bool = False) -> int:
+        if bump_id:
+            self._last_cmd_id += 1
+        payload = {
+            "state": self.state.value,
+            "turn": int(self.session.get("turn", 0)),
+            "command": command,
+            "command_id": self._last_cmd_id,
+            "message": message,
+            "updated_at": _now_iso(),
+            "source": "python",
+        }
+        atomic_write_json(self.status_path, payload)
+        self._save_session()
+        return self._last_cmd_id
+
+    def _pop_ahk_event(self) -> dict[str, Any] | None:
+        if not self.ahk_event_path.exists():
+            return None
+        try:
+            data = safe_read_json(self.ahk_event_path, default=None)
+        except Exception:
+            return None
+        for _ in range(3):
+            try:
+                self.ahk_event_path.unlink(missing_ok=True)
+                break
+            except OSError:
+                time.sleep(0.02)
+        return data if isinstance(data, dict) else None
+
+    def _handle_global_event(self, evt: dict[str, Any]) -> State | None:
+        event_name = evt.get("event")
+        if event_name == "quit":
+            self.log("INFO", "Quit hotkey received from AHK.")
+            return State.EXIT
+        if event_name == "restart":
+            self.log("INFO", "Restart hotkey received from AHK. Resetting error counters -> enter.")
+            self.session["consecutive_errors"] = 0
+            self.session["last_error_signature"] = ""
+            self._last_block_reason = ""
+            self._save_session()
+            return State.ENTER
+        return None
+
+    def _wait_for_trigger(
+        self, notify_msg: str, allow_manual: bool = False
+    ) -> tuple[dict[str, Any] | None, State | None]:
+        """Notify AHK and block until user presses Trigger, optional Manual Capture, Restart, or Quit."""
+        self._write_status(command="notify", message=notify_msg, bump_id=True)
+        self.log("INFO", notify_msg)
+        while True:
+            evt = self._pop_ahk_event()
+            if evt:
+                override = self._handle_global_event(evt)
+                if override is not None:
+                    return None, override
+                event_name = evt.get("event")
+                if event_name == "trigger":
+                    return evt, None
+                if event_name == "manual_capture":
+                    if allow_manual:
+                        return evt, None
+                    ignore_msg = f"Ignored Ctrl+Alt+M in '{self.state.value}' state."
+                    self.log("WARN", ignore_msg)
+                    self._write_status("notify", ignore_msg, bump_id=True)
+            time.sleep(self.poll_sec)
+
+    def _send_and_capture(self) -> tuple[bool, str, State | None]:
+        """Send ipc/outgoing.txt via AHK and wait for ipc/incoming.json capture or manual_capture event."""
+        cmd_id = self._write_status(
+            command="send_and_capture",
+            message=f"Turn {self.session['turn']}: sending outgoing.txt to chat...",
+            bump_id=True,
+        )
+        deadline = time.monotonic() + self.capture_timeout_sec
+
+        while time.monotonic() < deadline:
+            evt = self._pop_ahk_event()
+            if evt:
+                override = self._handle_global_event(evt)
+                if override is not None:
+                    return False, "interrupted", override
+                if evt.get("event") == "manual_capture":
+                    if self._has_nonempty_incoming():
+                        self.log("INFO", "Manual capture event received while waiting -> process.")
+                        return True, "manual", None
+                    return False, "Manual capture fired, but ipc\\incoming.json is empty.", None
+
+            try:
+                st = safe_read_json(self.status_path, default=None)
+            except Exception:
+                st = None
+
+            if isinstance(st, dict) and st.get("source") == "ahk" and int(st.get("command_id", -1)) == cmd_id:
+                cmd = st.get("command")
+                if cmd == "capture_done":
+                    return True, "", None
+                if cmd == "capture_failed":
+                    return False, str(st.get("message") or "AHK reported capture_failed."), None
+
+            time.sleep(self.poll_sec)
+
+        return False, f"Timed out after {self.capture_timeout_sec:.0f}s waiting for AHK capture.", None
+
+    def _record_error(self, signature: str, force_increment: bool = False) -> int:
+        if force_increment or signature == self.session.get("last_error_signature", ""):
+            count = int(self.session.get("consecutive_errors", 0)) + 1
+        else:
+            count = 1
+        self.session["consecutive_errors"] = count
+        self.session["last_error_signature"] = signature
+        self._save_session()
+        return count
+
+    def _reset_errors(self) -> None:
+        self.session["consecutive_errors"] = 0
+        self.session["last_error_signature"] = ""
+        self._save_session()
+
+    # ---------- Payload builders ----------
+
+    def _build_initial_outgoing(self, task_text: str) -> str:
+        init_template = safe_read_text(self.prompt_init_path).strip()
+        if not init_template:
+            raise ValueError("ipc\\prompt_init.txt is empty.")
+        context_obj = {
+            "type": "initial_task",
+            "turn": 1,
+            "workspace_root": str(self.sandbox.root),
+            "enter_context": self.session.get("enter_context", {}),
+            "task": task_text,
+        }
+        return f"{init_template}\n\n{json.dumps(context_obj, indent=2, ensure_ascii=False)}\n"
+
+    def _build_followup_task(self, task_text: str) -> str:
+        obj = {
+            "type": "new_task",
+            "turn": int(self.session.get("turn", 0)) + 1,
+            "workspace_root": str(self.sandbox.root),
+            "enter_context": self.session.get("enter_context", {}),
+            "task": task_text,
+        }
+        return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+    def _build_tool_results(self, results: list[dict[str, Any]], notes: str = "") -> str:
+        obj = {
+            "type": "tool_results",
+            "turn": int(self.session.get("turn", 0)),
+            "results": results,
+            "notes": notes,
+        }
+        return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+    def _build_protocol_error(self, error_msg: str) -> str:
+        obj = {
+            "type": "protocol_error",
+            "turn": int(self.session.get("turn", 0)),
+            "error": error_msg,
+            "reminder": "Respond ONLY with one valid JSON object matching {protocol_version: 1, calls: [...]}.",
+        }
+        return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+    # ---------- Main 7-state loop ----------
+
+    def run(self) -> None:
+        self.log("INFO", f"Agent orchestrator started. Workspace root: {self.sandbox.root}")
+        self.log("INFO", f"first_run={self.session['first_run']} | trigger hotkey in bridge.ahk")
+
+        while True:
+            self._save_session()
+
+            if self.state == State.ENTER:
+                self.state = self._do_enter()
+            elif self.state == State.READY:
+                self.state = self._do_ready()
+            elif self.state == State.READY_SUSPENDED:
+                self.state = self._do_ready_suspended()
+            elif self.state == State.PROCESS:
+                self.state = self._do_process()
+            elif self.state == State.BLOCKED_WAITING:
+                self.state = self._do_blocked_waiting()
+            elif self.state == State.BLOCKED_SUSPENDED:
+                self.state = self._do_blocked_suspended()
+            elif self.state == State.EXIT:
+                self._do_exit()
+                break
+
+    def _do_enter(self) -> State:
+        evt, override = self._wait_for_trigger(
+            "ENTER: Focus target window + Ctrl+Alt+S, or copy a reply + Ctrl+Alt+M to jump straight to process.",
+            allow_manual=True,
+        )
+        if override is not None:
+            return override
+        assert evt is not None
+
+        if evt.get("event") == "manual_capture":
+            if not self._has_nonempty_incoming():
+                self.log("WARN", "Manual capture ignored in enter: ipc\\incoming.json is empty.")
+                return State.ENTER
+            self._reset_errors()
+            self._last_block_reason = ""
+            self._mark_first_run_done()
+            self.session["turn"] = max(1, int(self.session.get("turn", 0)))
+            self._save_session()
+            self.log("INFO", "Manual capture received from enter -> process.")
+            return State.PROCESS
+
+        self.session["enter_context"] = {
+            "hwnd": evt.get("hwnd", 0),
+            "title": evt.get("title", ""),
+            "process": evt.get("process", ""),
+            "keyword_match": evt.get("keyword_match", ""),
+            "captured_at": evt.get("timestamp", _now_iso()),
+        }
+        self._save_session()
+        self.log("INFO", f"Captured enter context: {self.session['enter_context']}")
+        return State.READY
+        
+    def _do_ready(self) -> State:
+        task_text = safe_read_text(self.task_path).strip() if self.task_path.exists() else ""
+        outgoing_text = safe_read_text(self.outgoing_path).strip() if self.outgoing_path.exists() else ""
+        is_first = bool(self.session.get("first_run", True))
+
+        if is_first:
+            if not task_text:
+                self.log("WARN", "ipc\\task.txt is empty on first run.")
+                return State.READY_SUSPENDED
+            try:
+                payload = self._build_initial_outgoing(task_text)
+            except Exception as exc:
+                self._last_block_reason = f"Cannot build initial prompt: {exc}"
+                self.log("ERROR", self._last_block_reason)
+                return State.BLOCKED_SUSPENDED
+            atomic_write_text(self.outgoing_path, payload)
+            self.session["turn"] = 1
+        else:
+            if outgoing_text:
+                self.session["turn"] = max(1, int(self.session.get("turn", 0)))
+            elif task_text:
+                payload = self._build_followup_task(task_text)
+                atomic_write_text(self.outgoing_path, payload)
+                self.session["turn"] = int(self.session.get("turn", 0)) + 1
+            else:
+                self.log("WARN", "Both ipc\\task.txt and ipc\\outgoing.txt are empty.")
+                return State.READY_SUSPENDED
+
+        self._save_session()
+        ok, err, override = self._send_and_capture()
+        if override is not None:
+            return override
+        if not ok:
+            self._last_block_reason = err
+            self.log("ERROR", f"Initial send/capture failed: {err}")
+            return State.BLOCKED_SUSPENDED
+
+        self._last_block_reason = ""
+        self._mark_first_run_done()
+        self.log("INFO", "Response captured -> process.")
+        return State.PROCESS
+
+    def _do_ready_suspended(self) -> State:
+        _, override = self._wait_for_trigger(
+            "READY SUSPENDED: Write instructions into ipc\\task.txt, then press Trigger hotkey."
+        )
+        if override is not None:
+            return override
+        return State.READY
+
+    def _do_process(self) -> State:
+        max_turns = int(self.limits.get("max_turns", 25))
+        max_consec = int(self.limits.get("max_consecutive_errors", 3))
+        max_calls = int(self.limits.get("max_tool_calls_per_turn", 15))
+
+        if int(self.session.get("turn", 0)) > max_turns:
+            msg = f"Circuit breaker: exceeded max_turns ({max_turns})."
+            self._last_block_reason = msg
+            self.log("WARN", msg)
+            atomic_write_json(self.outgoing_path, {"type": "paused", "reason": msg})
+            return State.BLOCKED_SUSPENDED
+
+        raw_incoming = safe_read_text(self.incoming_path) if self.incoming_path.exists() else ""
+        try:
+            parsed = parse_model_json(raw_incoming)
+            calls, thought = validate_response_payload(parsed, max_calls)
+        except ValueError as exc:
+            err_msg = str(exc)
+            count = self._record_error("protocol_error", force_increment=True)
+            self.log("WARN", f"Protocol/JSON error ({count}/{max_consec}): {err_msg}")
+            if count >= max_consec:
+                self._last_block_reason = f"Protocol error circuit breaker ({count}/{max_consec}): {err_msg}"
+                atomic_write_text(
+                    self.outgoing_path,
+                    self._build_protocol_error(
+                        f"Circuit breaker tripped after {count} protocol errors. Last error: {err_msg}"
+                    ),
+                )
+                return State.BLOCKED_SUSPENDED
+            if int(self.session.get("turn", 0)) >= max_turns:
+                msg = f"Reached max_turns ({max_turns}) on protocol error retry."
+                self._last_block_reason = msg
+                self.log("WARN", msg)
+                atomic_write_text(self.outgoing_path, self._build_protocol_error(msg))
+                return State.BLOCKED_SUSPENDED
+            self.session["turn"] = int(self.session.get("turn", 0)) + 1
+            atomic_write_text(self.outgoing_path, self._build_protocol_error(err_msg))
+            self._save_session()
+            ok, send_err, override = self._send_and_capture()
+            if override is not None:
+                return override
+            if not ok:
+                self._last_block_reason = send_err
+                self.log("ERROR", f"Send/capture failed on protocol retry: {send_err}")
+                return State.BLOCKED_SUSPENDED
+            return State.PROCESS
+
+        if thought:
+            self.log("INFO", f"Model thought: {thought}")
+        self.log("INFO", f"Executing {len(calls)} tool call(s)...")
+
+        outcome = self.dispatcher.execute_batch(calls)
+
+        for r in outcome.results:
+            self.log("INFO", f"  [{r['id']}] {r['tool']} -> ok={r['ok']}")
+
+        if outcome.control == "ask_user":
+            assert outcome.control_payload is not None
+            reply_template = {
+                "type": "user_reply",
+                "turn": int(self.session.get("turn", 0)),
+                "completed_results": outcome.results,
+                "question": outcome.control_payload["question"],
+                "options": outcome.control_payload["options"],
+                "answer": "REPLACE_WITH_YOUR_DECISION",
+            }
+            atomic_write_json(self.outgoing_path, reply_template)
+            self._reset_errors()
+            self._last_block_reason = ""
+            self._pending_question = outcome.control_payload["question"]
+            return State.BLOCKED_WAITING
+
+        if outcome.control == "finish":
+            assert outcome.control_payload is not None
+            summary = outcome.control_payload["summary"]
+            self.log("INFO", f"Model called finish: {summary}")
+            self._finish_summary = summary
+            atomic_write_text(self.outgoing_path, "")
+            self._reset_errors()
+            self._last_block_reason = ""
+            return State.EXIT
+
+        # Error / circuit breaker tracking
+        if outcome.error_signature:
+            sig = "sandbox_violation" if outcome.had_sandbox_error else outcome.error_signature
+            count = self._record_error(sig, force_increment=outcome.had_sandbox_error)
+            self.log("WARN", f"Batch error count {count}/{max_consec} (sig={sig[:80]})")
+            if count >= max_consec:
+                self._last_block_reason = f"Batch error circuit breaker ({count}/{max_consec})."
+                atomic_write_text(
+                    self.outgoing_path,
+                    self._build_tool_results(
+                        outcome.results,
+                        notes=f"Circuit breaker tripped after {count} consecutive errors. Inspect logs\\agent.log.",
+                    ),
+                )
+                return State.BLOCKED_SUSPENDED
+        else:
+            self._reset_errors()
+
+        # Check turn ceiling before issuing the next request
+        if int(self.session.get("turn", 0)) >= max_turns:
+            msg = f"Reached max_turns ({max_turns}) after executing batch. Inspect outputs before continuing."
+            self._last_block_reason = msg
+            self.log("WARN", msg)
+            atomic_write_text(self.outgoing_path, self._build_tool_results(outcome.results, notes=msg))
+            return State.BLOCKED_SUSPENDED
+
+        self.session["turn"] = int(self.session.get("turn", 0)) + 1
+        atomic_write_text(self.outgoing_path, self._build_tool_results(outcome.results))
+        self._save_session()
+
+        ok, send_err, override = self._send_and_capture()
+        if override is not None:
+            return override
+        if not ok:
+            self._last_block_reason = send_err
+            self.log("ERROR", f"Send/capture failed: {send_err}")
+            return State.BLOCKED_SUSPENDED
+        self._last_block_reason = ""
+        return State.PROCESS
+
+    def _do_blocked_waiting(self) -> State:
+        q = getattr(self, "_pending_question", "Model requires a decision.")
+        evt, override = self._wait_for_trigger(
+            f"BLOCKED WAITING: {q[:100]} — Edit ipc\\outgoing.txt (Ctrl+Alt+S), or copy chat reply (Ctrl+Alt+M).",
+            allow_manual=True,
+        )
+        if override is not None:
+            return override
+        assert evt is not None
+
+        if evt.get("event") == "manual_capture":
+            if not self._has_nonempty_incoming():
+                self.log("WARN", "Manual capture ignored: ipc\\incoming.json is empty.")
+                return State.BLOCKED_WAITING
+            self._reset_errors()
+            self._last_block_reason = ""
+            self._mark_first_run_done()
+            self.session["turn"] = int(self.session.get("turn", 0)) + 1
+            self._save_session()
+            self.log("INFO", "Manual capture received from blocked waiting -> process.")
+            return State.PROCESS
+
+        if not self.outgoing_path.exists() or not safe_read_text(self.outgoing_path).strip():
+            self.log("WARN", "ipc\\outgoing.txt is empty; staying in blocked waiting.")
+            return State.BLOCKED_WAITING
+        self.session["turn"] = int(self.session.get("turn", 0)) + 1
+        self._save_session()
+        ok, err, override = self._send_and_capture()
+        if override is not None:
+            return override
+        if not ok:
+            self._last_block_reason = err
+            self.log("ERROR", f"Send/capture failed after user reply: {err}")
+            return State.BLOCKED_SUSPENDED
+        self._last_block_reason = ""
+        self._mark_first_run_done()
+        return State.PROCESS
+
+    def _do_blocked_suspended(self) -> State:
+        reason = getattr(self, "_last_block_reason", "").strip()
+        if reason:
+            msg = f"BLOCKED SUSPENDED ({reason[:100]}) — Ctrl+Alt+S to resume, or copy reply + Ctrl+Alt+M."
+        else:
+            msg = "BLOCKED SUSPENDED: Check logs\\agent.log. Ctrl+Alt+S to resume, or copy reply + Ctrl+Alt+M."
+        evt, override = self._wait_for_trigger(msg, allow_manual=True)
+        if override is not None:
+            return override
+        assert evt is not None
+        self._reset_errors()
+        self._last_block_reason = ""
+
+        if evt.get("event") == "manual_capture":
+            if not self._has_nonempty_incoming():
+                self._last_block_reason = "Manual capture fired with empty ipc\\incoming.json."
+                self.log("WARN", self._last_block_reason)
+                return State.BLOCKED_SUSPENDED
+            self._mark_first_run_done()
+            self.session["turn"] = max(1, int(self.session.get("turn", 0)))
+            self._save_session()
+            self.log("INFO", "Manual capture received from blocked suspended -> process.")
+            return State.PROCESS
+
+        outgoing = safe_read_text(self.outgoing_path).strip() if self.outgoing_path.exists() else ""
+        if not outgoing:
+            return State.READY
+        self.session["turn"] = max(1, int(self.session.get("turn", 0)))
+        self._save_session()
+        ok, err, override = self._send_and_capture()
+        if override is not None:
+            return override
+        if not ok:
+            self._last_block_reason = err
+            self.log("ERROR", f"Send/capture failed on resume: {err}")
+            return State.BLOCKED_SUSPENDED
+        self._mark_first_run_done()
+        self.log("INFO", "Response captured on resume -> process.")
+        return State.PROCESS
+
+    def _do_exit(self) -> None:
+        summary = getattr(self, "_finish_summary", "Exited cleanly.")
+        cmd = "quit_ahk" if self.ahk_cfg.get("quit_ahk_on_finish", False) else "notify"
+        self._write_status(command=cmd, message=f"EXIT: {summary}", bump_id=True)
+        self.log("INFO", f"Done. {summary}")
+        self.log("INFO", "Note: Delete state\\session.json (or set first_run=true) when starting a brand-new chat.")

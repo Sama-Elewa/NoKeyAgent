@@ -1,0 +1,17 @@
+{
+  "type": "tool_results",
+  "turn": 5,
+  "results": [
+    {
+      "id": "c1",
+      "tool": "write_file",
+      "ok": true,
+      "data": {
+        "path": "README.md",
+        "bytes_written": 14560,
+        "lines": 244
+      }
+    }
+  ],
+  "notes": ""
+}

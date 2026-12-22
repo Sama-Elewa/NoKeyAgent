@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from core.sandbox import SandboxError, WorkspaceSandbox
+from core.sanitizer import (
+    atomic_write_text,
+    safe_read_text,
+    strip_bom_and_invisible,
+    truncate_text,
+)
+
+ALLOWED_TOOLS = frozenset(
+    {
+        "list_dir",
+        "read_file",
+        "write_file",
+        "replace_in_file",
+        "run_command",
+        "ask_user",
+        "finish",
+    }
+)
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Terminate a process and all descendants on Windows."""
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+@dataclass
+class BatchOutcome:
+    results: list[dict[str, Any]]
+    control: str | None = None  # "ask_user" | "finish" | None
+    control_payload: dict[str, Any] | None = None
+    had_sandbox_error: bool = False
+    error_signature: str | None = None
+
+
+def validate_response_payload(payload: Any, max_calls: int) -> tuple[list[dict[str, Any]], str]:
+    """Validate and normalize the model's JSON response payload."""
+    if not isinstance(payload, dict):
+        raise ValueError("Top-level response must be a JSON object.")
+
+    version = payload.get("protocol_version", 1)
+    if version != 1:
+        raise ValueError(f"Unsupported protocol_version: {version!r}. Expected 1.")
+
+    thought = payload.get("thought", "")
+    if thought is None:
+        thought = ""
+    if not isinstance(thought, str):
+        raise ValueError("'thought' must be a string if provided.")
+
+    calls = payload.get("calls")
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("'calls' must be a non-empty JSON array.")
+    if len(calls) > max_calls:
+        raise ValueError(f"Too many tool calls ({len(calls)}). Max allowed per turn is {max_calls}.")
+
+    normalized: list[dict[str, Any]] = []
+    for idx, call in enumerate(calls, start=1):
+        if not isinstance(call, dict):
+            raise ValueError(f"calls[{idx - 1}] must be an object.")
+        tool_name = call.get("tool")
+        if not isinstance(tool_name, str) or tool_name not in ALLOWED_TOOLS:
+            raise ValueError(
+                f"calls[{idx - 1}].tool {tool_name!r} is invalid. Allowed: {sorted(ALLOWED_TOOLS)}."
+            )
+        args = call.get("args", {})
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise ValueError(f"calls[{idx - 1}].args must be an object.")
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            call_id = f"c{idx}"
+        normalized.append({"id": call_id.strip(), "tool": tool_name, "args": args})
+
+    return normalized, strip_bom_and_invisible(thought)[:300]
+
+
+class ToolDispatcher:
+    def __init__(self, sandbox: WorkspaceSandbox, limits: dict[str, Any]) -> None:
+        self.sandbox = sandbox
+        self.limits = limits
+
+    def execute_batch(self, calls: list[dict[str, Any]]) -> BatchOutcome:
+        results: list[dict[str, Any]] = []
+        error_parts: list[str] = []
+        had_sandbox_error = False
+
+        for call in calls:
+            call_id = call["id"]
+            tool = call["tool"]
+            args = call["args"]
+
+            try:
+                if tool == "ask_user":
+                    question = args.get("question")
+                    if not isinstance(question, str) or not question.strip():
+                        raise ValueError("'question' must be a non-empty string.")
+                    options_raw = args.get("options", [])
+                    if options_raw is None:
+                        options_raw = []
+                    if not isinstance(options_raw, list) or not all(isinstance(o, str) for o in options_raw):
+                        raise ValueError("'options' must be an array of strings.")
+                    clean_q = strip_bom_and_invisible(question).strip()
+                    clean_opts = [strip_bom_and_invisible(o).strip() for o in options_raw]
+                    results.append(
+                        {"id": call_id, "tool": tool, "ok": True, "data": {"paused_for_user": True}}
+                    )
+                    return BatchOutcome(
+                        results=results,
+                        control="ask_user",
+                        control_payload={"question": clean_q, "options": clean_opts},
+                        had_sandbox_error=had_sandbox_error,
+                    )
+
+                if tool == "finish":
+                    summary = args.get("summary")
+                    if not isinstance(summary, str) or not summary.strip():
+                        raise ValueError("'summary' must be a non-empty string.")
+                    clean_summary = strip_bom_and_invisible(summary).strip()
+                    results.append(
+                        {"id": call_id, "tool": tool, "ok": True, "data": {"summary": clean_summary}}
+                    )
+                    return BatchOutcome(
+                        results=results,
+                        control="finish",
+                        control_payload={"summary": clean_summary},
+                        had_sandbox_error=had_sandbox_error,
+                    )
+
+                handler = getattr(self, f"_tool_{tool}")
+                data, ok = handler(args)
+                result_item: dict[str, Any] = {
+                    "id": call_id,
+                    "tool": tool,
+                    "ok": ok,
+                    "data": data,
+                }
+                if not ok:
+                    if tool == "run_command":
+                        stderr_tail = str(data.get("stderr", ""))[-200:]
+                        error_parts.append(f"cmd:{args.get('cmd')}:{data.get('exit_code')}:{stderr_tail}")
+                    else:
+                        err_msg = str(data.get("error", "failed"))
+                        result_item["error"] = err_msg
+                        error_parts.append(f"{tool}:{err_msg[:160]}")
+                results.append(result_item)
+
+            except SandboxError as exc:
+                had_sandbox_error = True
+                err_msg = str(exc)
+                error_parts.append(f"sandbox:{err_msg[:120]}")
+                results.append({"id": call_id, "tool": tool, "ok": False, "error": err_msg})
+
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                error_parts.append(f"{tool}:{err_msg[:160]}")
+                results.append({"id": call_id, "tool": tool, "ok": False, "error": err_msg})
+
+        sig = "|".join(error_parts) if error_parts else None
+        return BatchOutcome(
+            results=results,
+            control=None,
+            control_payload=None,
+            had_sandbox_error=had_sandbox_error,
+            error_signature=sig,
+        )
+
+    def _tool_list_dir(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        rel_path = args.get("path", ".")
+        max_depth = args.get("max_depth", 2)
+        if not isinstance(max_depth, int) or isinstance(max_depth, bool):
+            raise ValueError("'max_depth' must be an integer.")
+        max_depth = max(1, min(max_depth, int(self.limits.get("max_list_dir_depth", 4))))
+        max_entries = int(self.limits.get("max_list_dir_entries", 200))
+
+        target = self.sandbox.resolve_path(rel_path, must_exist=True)
+        if not target.is_dir():
+            return {"error": f"Not a directory: {rel_path}"}, False
+
+        entries: list[dict[str, Any]] = []
+        truncated = False
+
+        def walk(current: Path, depth: int) -> None:
+            nonlocal truncated
+            if depth > max_depth or truncated:
+                return
+            try:
+                children = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                return
+            for child in children:
+                if len(entries) >= max_entries:
+                    truncated = True
+                    return
+                try:
+                    resolved = child.resolve(strict=True)
+                    if not self.sandbox._is_within_root(resolved):
+                        continue
+                except OSError:
+                    continue
+                is_dir = resolved.is_dir()
+                item: dict[str, Any] = {
+                    "path": self.sandbox.relative_posix(resolved),
+                    "type": "dir" if is_dir else "file",
+                }
+                if not is_dir:
+                    try:
+                        item["size"] = resolved.stat().st_size
+                    except OSError:
+                        item["size"] = -1
+                entries.append(item)
+                if is_dir and depth < max_depth:
+                    walk(resolved, depth + 1)
+
+        walk(target, 1)
+        return {
+            "path": self.sandbox.relative_posix(target),
+            "max_depth": max_depth,
+            "count": len(entries),
+            "truncated": truncated,
+            "entries": entries,
+        }, True
+
+    def _tool_read_file(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        rel_path = args.get("path")
+        if not isinstance(rel_path, str):
+            raise ValueError("'path' must be a string.")
+        target = self.sandbox.resolve_path(rel_path, must_exist=True)
+        if target.is_dir():
+            return {"error": f"Cannot read directory as file: {rel_path}"}, False
+
+        max_lines = int(self.limits.get("max_file_read_lines", 400))
+        start_line = args.get("start_line", 1)
+        end_line = args.get("end_line")
+        if not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1:
+            raise ValueError("'start_line' must be an integer >= 1.")
+        if end_line is None:
+            end_line = start_line + max_lines - 1
+        elif not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < start_line:
+            raise ValueError("'end_line' must be an integer >= start_line.")
+
+        truncated = False
+        if (end_line - start_line + 1) > max_lines:
+            end_line = start_line + max_lines - 1
+            truncated = True
+
+        content = safe_read_text(target)
+        lines = content.split("\n")
+        total_lines = len(lines)
+        actual_end = min(end_line, total_lines)
+        if actual_end < total_lines and end_line < total_lines:
+            truncated = True
+
+        selected = lines[start_line - 1 : actual_end] if start_line <= total_lines else []
+        return {
+            "path": self.sandbox.relative_posix(target),
+            "total_lines": total_lines,
+            "start_line": start_line,
+            "end_line": actual_end,
+            "truncated": truncated,
+            "content": "\n".join(selected),
+        }, True
+
+    def _tool_write_file(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        rel_path = args.get("path")
+        content = args.get("content")
+        if not isinstance(rel_path, str):
+            raise ValueError("'path' must be a string.")
+        if not isinstance(content, str):
+            raise ValueError("'content' must be a string.")
+
+        target = self.sandbox.resolve_path(rel_path, must_exist=False)
+        if target == self.sandbox.root:
+            raise SandboxError("Cannot overwrite workspace root directory.")
+        if target.exists() and target.is_dir():
+            return {"error": f"Path is a directory: {rel_path}"}, False
+
+        clean = strip_bom_and_invisible(content)
+        atomic_write_text(target, clean)
+        return {
+            "path": self.sandbox.relative_posix(target),
+            "bytes_written": len(clean.encode("utf-8")),
+            "lines": len(clean.split("\n")),
+        }, True
+
+    def _tool_replace_in_file(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        rel_path = args.get("path")
+        search = args.get("search")
+        replace = args.get("replace")
+        if not isinstance(rel_path, str):
+            raise ValueError("'path' must be a string.")
+        if not isinstance(search, str) or not search:
+            raise ValueError("'search' must be a non-empty string.")
+        if not isinstance(replace, str):
+            raise ValueError("'replace' must be a string.")
+
+        target = self.sandbox.resolve_path(rel_path, must_exist=True)
+        if target.is_dir():
+            return {"error": f"Path is a directory: {rel_path}"}, False
+
+        original = safe_read_text(target)
+        search_clean = strip_bom_and_invisible(search)
+        replace_clean = strip_bom_and_invisible(replace)
+
+        matches = original.count(search_clean)
+        if matches == 0:
+            return {
+                "error": "Search snippet not found (0 matches). Use read_file to verify exact text."
+            }, False
+        if matches > 1:
+            return {
+                "error": f"Search snippet matched {matches} times (must match exactly once). Add more context."
+            }, False
+
+        updated = original.replace(search_clean, replace_clean, 1)
+        atomic_write_text(target, updated)
+        return {
+            "path": self.sandbox.relative_posix(target),
+            "replaced": 1,
+            "lines_before": len(original.split("\n")),
+            "lines_after": len(updated.split("\n")),
+        }, True
+
+    def _tool_run_command(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        cmd = args.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError("'cmd' must be a non-empty string.")
+        cmd_clean = strip_bom_and_invisible(cmd).strip()
+
+        shell = args.get("shell", "cmd")
+        if shell not in ("cmd", "powershell"):
+            raise ValueError("'shell' must be 'cmd' or 'powershell'.")
+
+        default_t = int(self.limits.get("default_command_timeout_sec", 30))
+        max_t = int(self.limits.get("max_command_timeout_sec", 120))
+        timeout = args.get("timeout", default_t)
+        if not isinstance(timeout, int) or isinstance(timeout, bool):
+            raise ValueError("'timeout' must be an integer.")
+        timeout = max(1, min(timeout, max_t))
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        if shell == "cmd":
+            popen_args: str | list[str] = cmd_clean
+            use_shell = True
+        else:
+            popen_args = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                cmd_clean,
+            ]
+            use_shell = False
+
+        timed_out = False
+        proc = subprocess.Popen(
+            popen_args,
+            shell=use_shell,
+            cwd=str(self.sandbox.root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        try:
+            stdout_raw, stderr_raw = proc.communicate(timeout=timeout)
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_tree(proc.pid)
+            try:
+                stdout_raw, stderr_raw = proc.communicate(timeout=3)
+            except Exception:
+                stdout_raw, stderr_raw = "", ""
+            exit_code = -1
+
+        max_chars = int(self.limits.get("max_output_chars", 6000))
+        head_chars = int(self.limits.get("output_head_chars", 2000))
+        tail_chars = int(self.limits.get("output_tail_chars", 4000))
+
+        stdout_clean, stdout_trunc = truncate_text(
+            strip_bom_and_invisible(stdout_raw), max_chars, head_chars, tail_chars
+        )
+        stderr_clean, stderr_trunc = truncate_text(
+            strip_bom_and_invisible(stderr_raw), max_chars, head_chars, tail_chars
+        )
+
+        ok = (exit_code == 0) and (not timed_out)
+        return {
+            "shell": shell,
+            "cwd": str(self.sandbox.root),
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "stdout_truncated": stdout_trunc,
+            "stderr_truncated": stderr_trunc,
+            "stdout": stdout_clean,
+            "stderr": stderr_clean,
+        }, ok

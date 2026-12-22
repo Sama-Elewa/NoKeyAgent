@@ -1,0 +1,3 @@
+deep nested file ok
+line 2
+line 3

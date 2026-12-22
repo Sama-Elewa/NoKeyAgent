@@ -1,0 +1,66 @@
+{
+  "paths": {
+    "base_dir": "G:\\Agent",
+    "workspace_root": "G:\\Agent\\workspace",
+    "ipc_dir": "G:\\Agent\\ipc",
+    "state_dir": "G:\\Agent\\state",
+    "log_file": "G:\\Agent\\logs\\agent.log"
+  },
+  "limits": {
+    "max_turns": 25,
+    "max_consecutive_errors": 3,
+    "default_command_timeout_sec": 30,
+    "max_command_timeout_sec": 120,
+    "max_output_chars": 6000,
+    "output_head_chars": 2000,
+    "output_tail_chars": 4000,
+    "max_file_read_lines": 400,
+    "max_list_dir_entries": 200,
+    "max_list_dir_depth": 4,
+    "max_tool_calls_per_turn": 15
+  },
+  "enter": {
+    "keyword_regex": "(?i)(error|exception|failed|bug|todo|task|untitled|blender|vscode|cmd|powershell)",
+    "capture_selection": false
+  },
+  "orchestrator": {
+    "poll_interval_ms": 250,
+    "capture_timeout_sec": 240,
+    "auto_exit_on_finish": true
+  },
+  "ahk": {
+    "poll_interval_ms": 250,
+    "chat_hwnd": 0,
+    "chat_window_title_hint": "Gemini",
+    "chat_input_x": 0,
+    "chat_input_y": 0,
+    "stop_btn_x": 0,
+    "stop_btn_y": 0,
+    "stop_btn_idle_color": "",
+    "stop_btn_active_color": "",
+    "stop_detect_mode": "match_idle",
+    "color_tolerance": 18,
+    "start_appear_timeout_ms": 10000,
+    "response_timeout_ms": 180000,
+    "post_stop_delay_ms": 250,
+    "scroll_click_x": 0,
+    "scroll_click_y": 0,
+    "scroll_end_key": "End",
+    "scroll_settle_ms": 1000,
+    "copy_btn_x": 0,
+    "copy_btn_y": 0,
+	"copy_mode": "keyboard",
+    "copy_anchor": "chat_input",
+    "copy_focus_key": "Tab",
+    "copy_focus_steps": 3,
+    "copy_focus_step_delay_ms": 120,
+    "copy_activate_key": "Enter",
+    "copy_activate_delay_ms": 120,
+    "copy_retries": 3,
+    "clip_wait_sec": 3.0,
+    "send_method": "enter",
+    "paste_settle_ms": 150,
+    "click_settle_ms": 120,
+    "quit_ahk_on_finish": false
+  }
+}

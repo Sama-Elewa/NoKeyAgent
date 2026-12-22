@@ -1,0 +1,7 @@
+line1: start
+line2: DUP_LINE
+line3: alpha
+line4: UNIQUE_AFTER
+line5: beta
+line6: DUP_LINE
+line7: end
