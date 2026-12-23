@@ -15,8 +15,23 @@ from core.history import (
     list_runs,
     undo_run,
 )
+from core.memory import (
+    clear_memory,
+    edit_memory_interactive,
+    get_memory_path,
+    parse_memory_config,
+    read_memory,
+)
 from core.permissions import VALID_PRESETS
-from core.sanitizer import safe_read_json
+from core.routines import (
+    RoutineError,
+    format_routine_summary,
+    format_routines_table,
+    list_routines,
+    load_routine,
+    resolve_routine_preset,
+)
+from core.sanitizer import atomic_write_text, safe_read_json
 from core.skills import (
     DEFAULT_SKILLS_DIR,
     SkillError,
@@ -24,7 +39,11 @@ from core.skills import (
     list_skills,
     load_skill,
 )
-from core.state_machine import AgentStateMachine, VALID_WORKFLOWS
+from core.state_machine import (
+    AgentStateMachine,
+    VALID_WORKFLOWS,
+    validate_workspace_path,
+)
 
 
 class _TrackWorkflowAction(argparse.Action):
@@ -48,6 +67,21 @@ def resolve_state_dir(settings: dict[str, Any], repo_root: Path = BASE_DIR) -> P
     base_dir = raw_base if raw_base.is_absolute() else (repo_root / raw_base).resolve()
     raw_state = Path(paths.get("state_dir", "state"))
     return raw_state if raw_state.is_absolute() else (base_dir / raw_state).resolve()
+
+
+def resolve_workspace_root(
+    settings: dict[str, Any],
+    workspace_override: Path | str | None = None,
+    repo_root: Path = BASE_DIR,
+) -> Path:
+    """Resolve workspace root using the same rules as AgentStateMachine."""
+    if workspace_override is not None and str(workspace_override).strip():
+        return validate_workspace_path(workspace_override, repo_root, must_exist=True)
+    paths = settings.get("paths", {})
+    raw_base = Path(paths.get("base_dir", "."))
+    base_dir = raw_base if raw_base.is_absolute() else (repo_root / raw_base).resolve()
+    raw_ws = Path(paths.get("workspace_root", "workspace"))
+    return raw_ws if raw_ws.is_absolute() else (base_dir / raw_ws).resolve()
 
 
 def _print_undo_report(report: dict[str, Any]) -> None:
@@ -126,6 +160,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="Load a declarative built-in skill from skills/<NAME>/ before starting the run.",
     )
+    mem_toggle = parser.add_mutually_exclusive_group()
+    mem_toggle.add_argument(
+        "--use-memory",
+        action="store_true",
+        help="Opt in to injecting capped project memory notes into the initial prompt for this run.",
+    )
+    mem_toggle.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="Disable project memory injection for this run even if enabled in settings.",
+    )
     history_group = parser.add_mutually_exclusive_group()
     history_group.add_argument(
         "--gui",
@@ -157,6 +202,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--undo-last",
         action="store_true",
         help="Undo the most recent run with backups that modified files.",
+    )
+    history_group.add_argument(
+        "--show-memory",
+        action="store_true",
+        help="Print saved editable Markdown project memory for the target workspace and exit.",
+    )
+    history_group.add_argument(
+        "--edit-memory",
+        action="store_true",
+        help="Edit project memory notes under state/memory/<hash>.md for the target workspace and exit.",
+    )
+    history_group.add_argument(
+        "--clear-memory",
+        action="store_true",
+        help="Delete saved project memory notes for the target workspace and exit.",
+    )
+    history_group.add_argument(
+        "--list-routines",
+        action="store_true",
+        help="List saved manual routines under state/routines/*.json and exit.",
+    )
+    history_group.add_argument(
+        "--run-routine",
+        default=None,
+        metavar="NAME",
+        help="Load and run a saved routine from state/routines/<NAME>.json respecting its permission preset.",
     )
     parser.add_argument(
         "--dry-run",
@@ -248,6 +319,129 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --dry-run and --force require --undo-run or --undo-last.", file=sys.stderr)
         return 1
 
+    if args.show_memory or args.edit_memory or args.clear_memory:
+        if args.skill is not None:
+            print("ERROR: Memory commands cannot be combined with --skill.", file=sys.stderr)
+            return 1
+        if args.use_memory or args.no_memory:
+            print("ERROR: --use-memory / --no-memory apply only to agent runs or --gui.", file=sys.stderr)
+            return 1
+        state_dir = resolve_state_dir(settings)
+        try:
+            ws_root = resolve_workspace_root(settings, workspace_override=args.workspace)
+            mem_path = get_memory_path(state_dir, ws_root)
+            if args.show_memory:
+                _, max_chars = parse_memory_config(settings.get("memory"))
+                notes = read_memory(state_dir, ws_root)
+                print(f"Workspace: {ws_root}")
+                print(f"Memory file: {mem_path}")
+                print(f"Prompt cap: {max_chars} chars")
+                if notes.strip():
+                    print(f"Length: {len(notes.strip())} chars")
+                    print("---")
+                    print(notes.rstrip("\n"))
+                else:
+                    print("(No project memory saved for this workspace.)")
+                return 0
+            if args.edit_memory:
+                saved_path = edit_memory_interactive(state_dir, ws_root)
+                print(f"Saved project memory: {saved_path}")
+                return 0
+            removed = clear_memory(state_dir, ws_root)
+            if removed:
+                print(f"Cleared project memory: {mem_path}")
+            else:
+                print(f"No project memory file found to clear: {mem_path}")
+            return 0
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    if args.list_routines:
+        if args.skill is not None:
+            print("ERROR: --list-routines cannot be combined with --skill.", file=sys.stderr)
+            return 1
+        if args.use_memory or args.no_memory:
+            print("ERROR: --use-memory / --no-memory apply only to agent runs or --gui.", file=sys.stderr)
+            return 1
+        state_dir = resolve_state_dir(settings)
+        try:
+            routines = list_routines(state_dir)
+        except RoutineError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(format_routines_table(routines))
+        return 0
+
+    use_memory_override: bool | None = None
+    if args.use_memory:
+        use_memory_override = True
+    elif args.no_memory:
+        use_memory_override = False
+
+    if args.run_routine is not None:
+        state_dir = resolve_state_dir(settings)
+        try:
+            routine = load_routine(state_dir, args.run_routine)
+            ws_override = (
+                args.workspace
+                if args.workspace is not None
+                else (routine.workspace or None)
+            )
+            workflow_override = (
+                args.workflow
+                if getattr(args, "_workflow_explicit", False)
+                else routine.workflow
+            )
+            effective_mode, mode_note = resolve_routine_preset(
+                routine.preset,
+                mode_override=args.mode,
+            )
+            skill_name = args.skill if args.skill is not None else routine.skill
+            selected_skill = (
+                load_skill(skill_name, skills_dir=DEFAULT_SKILLS_DIR)
+                if skill_name is not None
+                else None
+            )
+            eff_mem_override = (
+                use_memory_override
+                if use_memory_override is not None
+                else (True if routine.use_memory else None)
+            )
+            machine = AgentStateMachine(
+                settings,
+                workspace_override=ws_override,
+                mode_override=effective_mode,
+                workflow_override=workflow_override,
+                skill=selected_skill,
+                use_memory_override=eff_mem_override,
+            )
+        except (RoutineError, SkillError, ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        atomic_write_text(machine.task_path, routine.task_template + "\n")
+        if mode_note:
+            stream = sys.stderr if mode_note.startswith("WARNING:") else sys.stdout
+            print(mode_note, file=stream, flush=True)
+        print(
+            format_routine_summary(
+                routine,
+                effective_preset=machine.permission_gate.preset,
+                effective_workflow=machine.workflow,
+                note=mode_note,
+            ),
+            flush=True,
+        )
+        if machine.skill is not None:
+            print(machine.format_active_skill_summary(), flush=True)
+        try:
+            machine.run()
+            return 0
+        except KeyboardInterrupt:
+            print("\nInterrupted by user (Ctrl+C).")
+            return 130
+
     selected_skill = None
     if args.skill is not None:
         try:
@@ -273,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
             mode_override=args.mode,
             workflow_override=workflow_override,
             skill_name=selected_skill.name if selected_skill is not None else None,
+            use_memory_override=use_memory_override,
         )
 
     try:
@@ -282,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             mode_override=args.mode,
             workflow_override=workflow_override,
             skill=selected_skill,
+            use_memory_override=use_memory_override,
         )
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

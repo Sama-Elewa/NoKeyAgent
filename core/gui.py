@@ -17,7 +17,23 @@ from core.history import (
     list_runs,
     undo_run,
 )
+from core.memory import (
+    clear_memory,
+    get_memory_path,
+    parse_memory_config,
+    read_memory,
+    write_memory,
+)
 from core.permissions import PermissionPreview, VALID_PRESETS
+from core.routines import (
+    Routine,
+    RoutineError,
+    delete_routine,
+    list_routines,
+    load_routine,
+    resolve_routine_preset,
+    save_routine,
+)
 from core.profiles import load_effective_ahk_config
 from core.sanitizer import atomic_write_text, safe_read_json, safe_read_text
 from core.skills import (
@@ -406,6 +422,7 @@ class GuiController:
         mode: str = "guarded",
         skill_name: str | None = None,
         fresh: bool = False,
+        use_memory: bool | None = None,
     ) -> Any:
         """Write ipc/task.txt, construct AgentStateMachine, and run on a background thread."""
         if self.running:
@@ -447,6 +464,7 @@ class GuiController:
             on_log=self.on_log,
             on_finish=self.on_finish,
             stop_event=self.stop_event,
+            use_memory_override=use_memory,
         )
         self.machine = machine
 
@@ -530,6 +548,102 @@ class GuiController:
         ws = workspace_override.strip() if isinstance(workspace_override, str) and workspace_override.strip() else None
         report = run_doctor(self.repo_root, workspace_override=ws)
         return report.format_report(), report.exit_code
+
+    # ---------- Project memory helpers ----------
+
+    def get_memory_config(self) -> tuple[bool, int]:
+        return parse_memory_config(self.settings.get("memory"))
+
+    def resolve_effective_workspace(self, workspace_path: str | Path | None = None) -> Path:
+        if workspace_path is not None and str(workspace_path).strip():
+            return validate_workspace_path(
+                workspace_path, self.repo_root, must_exist=True
+            )
+        return self.paths["workspace_root"].resolve(strict=False)
+
+    def get_memory_path_for(self, workspace_path: str | Path | None = None) -> Path:
+        ws = self.resolve_effective_workspace(workspace_path)
+        return get_memory_path(self.paths["state_dir"], ws)
+
+    def read_project_memory(self, workspace_path: str | Path | None = None) -> tuple[Path, str, int]:
+        ws = self.resolve_effective_workspace(workspace_path)
+        _, max_chars = self.get_memory_config()
+        mem_path = get_memory_path(self.paths["state_dir"], ws)
+        content = read_memory(self.paths["state_dir"], ws)
+        return mem_path, content, max_chars
+
+    def save_project_memory(
+        self, content: str, workspace_path: str | Path | None = None
+    ) -> Path:
+        ws = self.resolve_effective_workspace(workspace_path)
+        return write_memory(self.paths["state_dir"], ws, content)
+
+    def clear_project_memory(self, workspace_path: str | Path | None = None) -> tuple[Path, bool]:
+        ws = self.resolve_effective_workspace(workspace_path)
+        mem_path = get_memory_path(self.paths["state_dir"], ws)
+        removed = clear_memory(self.paths["state_dir"], ws)
+        return mem_path, removed
+
+    # ---------- Saved routines helpers ----------
+
+    def load_saved_routines(self) -> tuple[list[Routine], str]:
+        """Return (routines, warning_message). Never raises on corrupt routine files."""
+        try:
+            return list_routines(self.paths["state_dir"]), ""
+        except RoutineError as exc:
+            return [], f"Failed to load routines: {exc}"
+        except OSError as exc:
+            return [], f"Failed to read routines directory: {exc}"
+
+    def save_saved_routine(self, routine: Routine | dict[str, Any]) -> Path:
+        return save_routine(self.paths["state_dir"], routine)
+
+    def delete_saved_routine(self, name: str) -> bool:
+        return delete_routine(self.paths["state_dir"], name)
+
+    def start_routine(
+        self,
+        name: str,
+        *,
+        workspace_override: str | Path | None = None,
+        workflow_override: str | None = None,
+        mode_override: str | None = None,
+        skill_override: str | None = None,
+        use_memory: bool | None = None,
+        fresh: bool = False,
+    ) -> tuple[Any, Routine, str]:
+        """Load a saved routine and start it while honoring its permission preset."""
+        routine = load_routine(self.paths["state_dir"], name)
+        ws_raw: str | Path | None = (
+            workspace_override
+            if workspace_override is not None and str(workspace_override).strip()
+            else (routine.workspace or None)
+        )
+        eff_wf = (
+            normalize_workflow(workflow_override)
+            if workflow_override is not None
+            else routine.workflow
+        )
+        eff_mode, mode_note = resolve_routine_preset(
+            routine.preset,
+            mode_override=mode_override,
+        )
+        eff_skill = skill_override if skill_override is not None else routine.skill
+        eff_mem = (
+            use_memory
+            if use_memory is not None
+            else (True if routine.use_memory else None)
+        )
+        machine = self.start_run(
+            routine.task_template,
+            workspace_path=ws_raw,
+            workflow=eff_wf,
+            mode=eff_mode,
+            skill_name=eff_skill,
+            fresh=fresh,
+            use_memory=eff_mem,
+        )
+        return machine, routine, mode_note
 
 
 class _ApprovalModal:
@@ -676,6 +790,7 @@ class NoKeyAgentGUI:
         initial_workflow: str | None = None,
         initial_mode: str | None = None,
         initial_skill: str | None = None,
+        initial_use_memory: bool | None = None,
     ) -> None:
         import tkinter as tk
         from tkinter import filedialog, messagebox, ttk
@@ -727,12 +842,26 @@ class NoKeyAgentGUI:
         self.turn_var = tk.StringVar(value="0")
         self.active_mode_var = tk.StringVar(value="")
         self.ws_boundary_var = tk.StringVar(value=default_ws)
+        try:
+            default_use_mem, default_mem_cap = self.controller.get_memory_config()
+        except ValueError:
+            default_use_mem, default_mem_cap = False, 2000
+        start_use_mem = default_use_mem if initial_use_memory is None else bool(initial_use_memory)
+        self._memory_max_chars = default_mem_cap
+        self.use_memory_var = tk.BooleanVar(value=start_use_mem)
+        self.memory_path_var = tk.StringVar(value="")
+        self.memory_stats_var = tk.StringVar(value="")
+        self.routine_detail_var = tk.StringVar(value="Select a saved routine to view its details.")
+        self._routines_by_name: dict[str, Routine] = {}
+
         self.status_msg_var = tk.StringVar(value="Ready. Enter a task and click Start.")
 
         self._build_ui(skill_choices)
         self._update_skill_info()
         self._update_mode_display()
         self._refresh_health_badge()
+        self._refresh_memory_tab()
+        routine_warn = self._refresh_routines_tab()
 
         initial_task = self.controller.read_initial_task()
         if initial_task.strip():
@@ -740,6 +869,8 @@ class NoKeyAgentGUI:
 
         if skill_warn:
             self._append_log("WARN", skill_warn)
+        if routine_warn:
+            self._append_log("WARN", routine_warn)
 
         self._poll_job = self.root.after(100, self._poll_queue)
         self._health_job = self.root.after(2000, self._poll_health_idle)
@@ -848,11 +979,14 @@ class NoKeyAgentGUI:
         self.fresh_btn = ttk.Button(run_btns, text="Fresh", width=12, command=self._on_fresh)
         self.fresh_btn.pack()
 
-        # --- Row 2: Live Run View ---
-        live = ttk.LabelFrame(main, text="Live Run View", padding=8)
-        live.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        # --- Row 2: Tabbed Live Run / Project Memory / Saved Routines ---
+        self.notebook = ttk.Notebook(main)
+        self.notebook.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+
+        live = ttk.Frame(self.notebook, padding=8)
         live.columnconfigure(0, weight=1)
         live.rowconfigure(2, weight=1)
+        self.notebook.add(live, text="Live Run View")
 
         meta = ttk.Frame(live)
         meta.grid(row=0, column=0, sticky="ew", pady=(0, 4))
@@ -904,6 +1038,114 @@ class NoKeyAgentGUI:
         self.log_text.grid(row=0, column=0, sticky="nsew")
         log_scroll.grid(row=0, column=1, sticky="ns")
         paned.add(log_box, weight=3)
+
+        # --- Tab 2: Project Memory ---
+        mem_tab = ttk.Frame(self.notebook, padding=8)
+        mem_tab.columnconfigure(0, weight=1)
+        mem_tab.rowconfigure(2, weight=1)
+        self.notebook.add(mem_tab, text="Project Memory")
+
+        mem_top = ttk.Frame(mem_tab)
+        mem_top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.use_memory_chk = ttk.Checkbutton(
+            mem_top,
+            text="Include project memory in initial prompt (opt-in)",
+            variable=self.use_memory_var,
+        )
+        self.use_memory_chk.pack(side=tk.LEFT)
+        ttk.Label(
+            mem_top, textvariable=self.memory_stats_var, foreground="#444444"
+        ).pack(side=tk.RIGHT)
+
+        mem_path_row = ttk.Frame(mem_tab)
+        mem_path_row.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(mem_path_row, text="File:", font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        ttk.Label(mem_path_row, textvariable=self.memory_path_var, font=("Consolas", 8)).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+
+        mem_editor_frame = ttk.Frame(mem_tab)
+        mem_editor_frame.grid(row=2, column=0, sticky="nsew")
+        mem_editor_frame.columnconfigure(0, weight=1)
+        mem_editor_frame.rowconfigure(0, weight=1)
+        self.memory_text = tk.Text(mem_editor_frame, wrap=tk.WORD, font=("Consolas", 9))
+        mem_scroll = ttk.Scrollbar(mem_editor_frame, orient=tk.VERTICAL, command=self.memory_text.yview)
+        self.memory_text.configure(yscrollcommand=mem_scroll.set)
+        self.memory_text.grid(row=0, column=0, sticky="nsew")
+        mem_scroll.grid(row=0, column=1, sticky="ns")
+        self.memory_text.bind("<<Modified>>", self._on_memory_modified)
+
+        mem_btns = ttk.Frame(mem_tab)
+        mem_btns.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        ttk.Button(mem_btns, text="Save Memory", command=self._on_save_memory).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(mem_btns, text="Reload", command=self._refresh_memory_tab).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(mem_btns, text="Clear Memory", command=self._on_clear_memory).pack(
+            side=tk.LEFT
+        )
+
+        # --- Tab 3: Saved Routines ---
+        rt_tab = ttk.Frame(self.notebook, padding=8)
+        rt_tab.columnconfigure(0, weight=1)
+        rt_tab.rowconfigure(0, weight=1)
+        self.notebook.add(rt_tab, text="Saved Routines")
+
+        rt_tree_frame = ttk.Frame(rt_tab)
+        rt_tree_frame.grid(row=0, column=0, sticky="nsew")
+        rt_tree_frame.columnconfigure(0, weight=1)
+        rt_tree_frame.rowconfigure(0, weight=1)
+
+        rt_cols = ("name", "workflow", "preset", "skill", "memory", "workspace")
+        self.routines_tree = ttk.Treeview(
+            rt_tree_frame, columns=rt_cols, show="headings", selectmode="browse"
+        )
+        rt_headings = {
+            "name": ("Name", 160),
+            "workflow": ("Workflow", 80),
+            "preset": ("Preset", 90),
+            "skill": ("Skill", 130),
+            "memory": ("Memory", 70),
+            "workspace": ("Workspace", 260),
+        }
+        for cid, (label, width) in rt_headings.items():
+            self.routines_tree.heading(cid, text=label)
+            self.routines_tree.column(cid, width=width, anchor="w")
+        rt_scroll = ttk.Scrollbar(
+            rt_tree_frame, orient=tk.VERTICAL, command=self.routines_tree.yview
+        )
+        self.routines_tree.configure(yscrollcommand=rt_scroll.set)
+        self.routines_tree.grid(row=0, column=0, sticky="nsew")
+        rt_scroll.grid(row=0, column=1, sticky="ns")
+        self.routines_tree.bind("<<TreeviewSelect>>", self._on_routine_selected)
+        self.routines_tree.bind("<Double-1>", lambda _e: self._on_run_routine())
+
+        ttk.Label(
+            rt_tab,
+            textvariable=self.routine_detail_var,
+            wraplength=920,
+            justify=tk.LEFT,
+        ).grid(row=1, column=0, sticky="ew", pady=(6, 6))
+
+        rt_btns = ttk.Frame(rt_tab)
+        rt_btns.grid(row=2, column=0, sticky="ew")
+        self.run_routine_btn = ttk.Button(
+            rt_btns, text="Run Selected Routine", command=self._on_run_routine
+        )
+        self.run_routine_btn.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            rt_btns, text="Load Into Setup", command=self._on_load_routine_into_setup
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            rt_btns, text="Save Current As Routine...", command=self._on_save_routine_dialog
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.delete_routine_btn = ttk.Button(
+            rt_btns, text="Delete Selected", command=self._on_delete_routine
+        )
+        self.delete_routine_btn.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(rt_btns, text="Refresh", command=self._refresh_routines_tab).pack(side=tk.LEFT)
 
         # --- Row 3: Quick Actions ---
         actions = ttk.Frame(main)
@@ -963,11 +1205,13 @@ class NoKeyAgentGUI:
         if chosen:
             self.workspace_var.set(chosen)
             self.ws_boundary_var.set(chosen)
+            self._refresh_memory_tab()
 
     def _reset_workspace(self) -> None:
         default_ws = str(self.controller.paths["workspace_root"])
         self.workspace_var.set(default_ws)
         self.ws_boundary_var.set(default_ws)
+        self._refresh_memory_tab()
 
     def _set_running_ui(self, is_running: bool) -> None:
         tk = self.tk
@@ -981,6 +1225,9 @@ class NoKeyAgentGUI:
         self.workflow_cb.configure(state=combo_state)
         self.mode_cb.configure(state=combo_state)
         self.skill_cb.configure(state=combo_state)
+        self.use_memory_chk.configure(state=run_state)
+        self.run_routine_btn.configure(state=run_state)
+        self.delete_routine_btn.configure(state=run_state)
         self.stop_btn.configure(state=tk.NORMAL if is_running else tk.DISABLED)
 
     def _set_plan_text(self, text: str) -> None:
@@ -1010,6 +1257,7 @@ class NoKeyAgentGUI:
         preset = self.mode_var.get().strip().lower()
         skill = self._selected_skill()
         skill_name = skill.name if skill is not None else None
+        use_mem = bool(self.use_memory_var.get())
         try:
             machine = self.controller.start_run(
                 task_text,
@@ -1017,6 +1265,7 @@ class NoKeyAgentGUI:
                 workflow=wf,
                 mode=preset,
                 skill_name=skill_name,
+                use_memory=use_mem,
             )
         except Exception as exc:
             self.messagebox.showerror("Cannot Start Run", str(exc))
@@ -1115,6 +1364,256 @@ class NoKeyAgentGUI:
         if not self.controller.running:
             self._refresh_health_badge()
         self._health_job = self.root.after(2000, self._poll_health_idle)
+
+    # ---------- Project Memory & Saved Routines tabs ----------
+
+    def _update_memory_stats(self, text: str) -> None:
+        length = len(text.strip())
+        cap = self._memory_max_chars
+        if length > cap:
+            self.memory_stats_var.set(f"{length} / {cap} chars (will be truncated)")
+        else:
+            self.memory_stats_var.set(f"{length} / {cap} chars")
+
+    def _on_memory_modified(self, _e: Any = None) -> None:
+        if self.memory_text.edit_modified():
+            self._update_memory_stats(self.memory_text.get("1.0", self.tk.END))
+            self.memory_text.edit_modified(False)
+
+    def _refresh_memory_tab(self) -> None:
+        ws_raw = self.workspace_var.get().strip()
+        try:
+            mem_path, content, max_chars = self.controller.read_project_memory(ws_raw or None)
+        except Exception as exc:
+            self.memory_path_var.set(f"(invalid workspace: {exc})")
+            self.memory_stats_var.set("")
+            return
+        self._memory_max_chars = max_chars
+        self.memory_path_var.set(str(mem_path))
+        self.memory_text.delete("1.0", self.tk.END)
+        if content:
+            self.memory_text.insert("1.0", content)
+        self.memory_text.edit_modified(False)
+        self._update_memory_stats(content)
+
+    def _on_save_memory(self) -> None:
+        ws_raw = self.workspace_var.get().strip()
+        content = self.memory_text.get("1.0", self.tk.END).rstrip("\n")
+        try:
+            mem_path = self.controller.save_project_memory(content, ws_raw or None)
+        except Exception as exc:
+            self.messagebox.showerror("Save Memory Failed", str(exc))
+            return
+        self._update_memory_stats(content)
+        self.memory_path_var.set(str(mem_path))
+        self.status_msg_var.set(f"Saved project memory to {mem_path.name}.")
+        self._append_log("INFO", f"Saved project memory: {mem_path}")
+
+    def _on_clear_memory(self) -> None:
+        ws_raw = self.workspace_var.get().strip()
+        try:
+            mem_path, _ = self.controller.get_memory_path_for(ws_raw or None), False
+        except Exception as exc:
+            self.messagebox.showerror("Clear Memory Failed", str(exc))
+            return
+        if not self.messagebox.askyesno(
+            "Clear Project Memory",
+            f"Delete saved project memory file?\n{mem_path}",
+        ):
+            return
+        try:
+            _, removed = self.controller.clear_project_memory(ws_raw or None)
+        except Exception as exc:
+            self.messagebox.showerror("Clear Memory Failed", str(exc))
+            return
+        self.memory_text.delete("1.0", self.tk.END)
+        self.memory_text.edit_modified(False)
+        self._update_memory_stats("")
+        msg = f"Cleared project memory: {mem_path}" if removed else "No saved project memory file to clear."
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _refresh_routines_tab(self) -> str:
+        for item in self.routines_tree.get_children():
+            self.routines_tree.delete(item)
+        routines, warn = self.controller.load_saved_routines()
+        self._routines_by_name = {r.name: r for r in routines}
+        for r in routines:
+            ws_label = r.workspace or "(default)"
+            skill_label = r.skill or "-"
+            mem_label = "yes" if r.use_memory else "no"
+            self.routines_tree.insert(
+                "",
+                self.tk.END,
+                iid=r.name,
+                values=(r.name, r.workflow, r.preset, skill_label, mem_label, ws_label),
+            )
+        if not routines:
+            self.routine_detail_var.set(
+                warn or "No saved routines yet. Click 'Save Current As Routine...' to create one."
+            )
+        else:
+            self.routine_detail_var.set("Select a saved routine to view its description and task template.")
+        return warn
+
+    def _selected_routine(self) -> Routine | None:
+        sel = self.routines_tree.selection()
+        if not sel:
+            return None
+        return self._routines_by_name.get(sel[0])
+
+    def _on_routine_selected(self, _e: Any = None) -> None:
+        rt = self._selected_routine()
+        if rt is None:
+            return
+        parts = [f"Routine '{rt.name}' ({rt.workflow}/{rt.preset}, memory={'on' if rt.use_memory else 'off'})"]
+        if rt.description:
+            parts.append(f"Description: {rt.description}")
+        preview = rt.task_template.replace("\n", " ")
+        if len(preview) > 220:
+            preview = preview[:217] + "..."
+        parts.append(f"Task: {preview}")
+        self.routine_detail_var.set(" | ".join(parts))
+
+    def _on_load_routine_into_setup(self) -> None:
+        rt = self._selected_routine()
+        if rt is None:
+            self.messagebox.showinfo("Saved Routines", "Select a routine first.")
+            return
+        ws_val = rt.workspace or str(self.controller.paths["workspace_root"])
+        self.workspace_var.set(ws_val)
+        self.ws_boundary_var.set(ws_val)
+        self.workflow_var.set(WORKFLOW_KEY_TO_LABEL[rt.workflow])
+        self.mode_var.set(rt.preset)
+        self.skill_var.set(rt.skill if rt.skill in self._skills_by_name else "(None)")
+        self.use_memory_var.set(rt.use_memory)
+        self.task_text.delete("1.0", self.tk.END)
+        self.task_text.insert("1.0", rt.task_template)
+        self._update_skill_info()
+        self._update_mode_display()
+        self._refresh_memory_tab()
+        self.status_msg_var.set(f"Loaded routine '{rt.name}' into setup.")
+
+    def _on_run_routine(self) -> None:
+        if self.controller.running:
+            self.messagebox.showwarning("Run Active", "Stop the active run before starting a routine.")
+            return
+        rt = self._selected_routine()
+        if rt is None:
+            self.messagebox.showinfo("Saved Routines", "Select a routine first.")
+            return
+        try:
+            machine, loaded, mode_note = self.controller.start_routine(rt.name)
+        except Exception as exc:
+            self.messagebox.showerror("Cannot Run Routine", str(exc))
+            return
+        ws_display = str(machine.sandbox.root)
+        self.workspace_var.set(ws_display)
+        self.ws_boundary_var.set(ws_display)
+        self.workflow_var.set(WORKFLOW_KEY_TO_LABEL[loaded.workflow])
+        self.mode_var.set(loaded.preset)
+        self.skill_var.set(loaded.skill if loaded.skill in self._skills_by_name else "(None)")
+        self.use_memory_var.set(bool(machine.use_memory))
+        self.task_text.delete("1.0", self.tk.END)
+        self.task_text.insert("1.0", loaded.task_template)
+        self._update_skill_info()
+        self._update_mode_display()
+        self.active_mode_var.set(
+            effective_mode_label(loaded.workflow, loaded.preset, machine.skill)
+        )
+        self.state_var.set(State.ENTER.value)
+        self.turn_var.set(str(machine.session.get("turn", 0)))
+        self.status_msg_var.set(f"Running routine '{loaded.name}' ({loaded.preset})...")
+        self._set_plan_text(f"Routine '{loaded.name}' started. Waiting for trigger (Ctrl+Alt+S)...")
+        self._set_running_ui(True)
+        self.notebook.select(0)
+        self._append_log("INFO", f"Started routine '{loaded.name}' (preset={loaded.preset}, workflow={loaded.workflow}).")
+        if mode_note:
+            self._append_log("WARN" if mode_note.startswith("WARNING:") else "INFO", mode_note)
+
+    def _on_save_routine_dialog(self) -> None:
+        tk = self.tk
+        ttk = self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Save Routine")
+        win.geometry("540x360")
+        win.transient(self.root)
+        win.grab_set()
+
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill=tk.BOTH, expand=True)
+        frame.columnconfigure(1, weight=1)
+        frame.rowconfigure(3, weight=1)
+
+        name_var = tk.StringVar(value="")
+        desc_var = tk.StringVar(value="")
+        ws_raw = self.workspace_var.get().strip()
+        wf = WORKFLOW_LABEL_TO_KEY.get(self.workflow_var.get(), "do")
+        preset = self.mode_var.get().strip().lower() or "guarded"
+        skill = self._selected_skill()
+        skill_name = skill.name if skill is not None else None
+        mem_var = tk.BooleanVar(value=bool(self.use_memory_var.get()))
+
+        ttk.Label(frame, text="Name (a-z, 0-9, _ -):").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ttk.Entry(frame, textvariable=name_var).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
+
+        ttk.Label(frame, text="Description:").grid(row=1, column=0, sticky="w", pady=(0, 6))
+        ttk.Entry(frame, textvariable=desc_var).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
+
+        meta_line = f"Workflow: {wf} | Preset: {preset} | Skill: {skill_name or '(none)'} | Workspace: {ws_raw or '(default)'}"
+        ttk.Label(frame, text=meta_line, wraplength=500, foreground="#444444").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(0, 6)
+        )
+
+        task_box = tk.Text(frame, height=8, wrap=tk.WORD, font=("Segoe UI", 9))
+        task_box.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(0, 6))
+        current_task = self.task_text.get("1.0", tk.END).strip()
+        if current_task:
+            task_box.insert("1.0", current_task)
+
+        ttk.Checkbutton(frame, text="Include project memory when run", variable=mem_var).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+
+        def _do_save() -> None:
+            routine_obj = Routine(
+                name=name_var.get().strip(),
+                workspace=ws_raw,
+                workflow=wf,
+                preset=preset,
+                skill=skill_name,
+                task_template=task_box.get("1.0", tk.END).strip(),
+                description=desc_var.get().strip(),
+                use_memory=bool(mem_var.get()),
+            )
+            try:
+                path = self.controller.save_saved_routine(routine_obj)
+            except Exception as exc:
+                self.messagebox.showerror("Invalid Routine", str(exc), parent=win)
+                return
+            self._append_log("INFO", f"Saved routine '{routine_obj.name}' -> {path}")
+            self._refresh_routines_tab()
+            win.destroy()
+
+        btns = ttk.Frame(frame)
+        btns.grid(row=5, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text="Save", command=_do_save).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side=tk.LEFT)
+
+    def _on_delete_routine(self) -> None:
+        rt = self._selected_routine()
+        if rt is None:
+            self.messagebox.showinfo("Saved Routines", "Select a routine first.")
+            return
+        if not self.messagebox.askyesno("Delete Routine", f"Delete saved routine '{rt.name}'?"):
+            return
+        try:
+            self.controller.delete_saved_routine(rt.name)
+        except Exception as exc:
+            self.messagebox.showerror("Delete Failed", str(exc))
+            return
+        self._append_log("INFO", f"Deleted routine '{rt.name}'.")
+        self._refresh_routines_tab()
 
     # ---------- Quick actions ----------
 
@@ -1322,6 +1821,7 @@ def launch_gui(
     mode_override: str | None = None,
     workflow_override: str | None = None,
     skill_name: str | None = None,
+    use_memory_override: bool | None = None,
 ) -> int:
     """Create and run the tkinter desktop control window."""
     controller = GuiController(settings, repo_root=repo_root)
@@ -1331,6 +1831,7 @@ def launch_gui(
         initial_workflow=workflow_override,
         initial_mode=mode_override,
         initial_skill=skill_name,
+        initial_use_memory=use_memory_override,
     )
     app.mainloop()
     return 0

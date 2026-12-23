@@ -390,10 +390,16 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         if (gCancelCapture)
             return
 
-        if (gCfg["send_method"] = "ctrl_enter")
+        if (gCfg["send_method"] = "ctrl_enter") {
+		    ; Send("^{Enter}")
+            Sleep(300)
             Send("^{Enter}")
-        else
+		}
+        else {
+			; Send("^{Enter}")
+            Sleep(300)
             Send("{Enter}")
+		}
 
         if !WaitForGenerationDone(targetHwnd) {
             if (!gCancelCapture)

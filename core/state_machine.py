@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.history import DEFAULT_MAX_RUNS_KEPT, RunHistory, format_run_summary
+from core.memory import (
+    format_memory_prompt_block,
+    parse_memory_config,
+    read_memory,
+)
 from core.permissions import (
     PermissionGate,
     PermissionPreview,
@@ -205,6 +210,7 @@ class AgentStateMachine:
         on_log: Callable[[str, str], Any] | None = None,
         on_finish: Callable[[dict[str, Any]], Any] | None = None,
         stop_event: threading.Event | None = None,
+        use_memory_override: bool | None = None,
     ) -> None:
         self.settings = settings
         self._on_status_change = on_status_change
@@ -218,6 +224,12 @@ class AgentStateMachine:
         self.limits = settings["limits"]
         raw_hist = settings.get("history")
         self.history_cfg = raw_hist if isinstance(raw_hist, dict) else {}
+        raw_memory = settings.get("memory")
+        self.memory_cfg = raw_memory if isinstance(raw_memory, dict) else {}
+        self.use_memory, self.memory_max_chars = parse_memory_config(
+            self.memory_cfg,
+            use_memory_override=use_memory_override,
+        )
         self.orch = settings["orchestrator"]
         self.ahk_cfg = dict(settings.get("ahk", {})) if isinstance(settings.get("ahk"), dict) else {}
 
@@ -730,6 +742,20 @@ class AgentStateMachine:
                 init_template = f"{before.rstrip()}\n\n{skill_block}\n\n{marker}{after}".strip()
             else:
                 init_template = f"{init_template}\n\n{skill_block}".strip()
+        memory_injected = False
+        if self.use_memory:
+            raw_notes = read_memory(self.state_dir, self.sandbox.root)
+            memory_block = format_memory_prompt_block(
+                raw_notes, max_chars=self.memory_max_chars
+            )
+            if memory_block:
+                memory_injected = True
+                marker = "--- INITIAL CONTEXT ---"
+                if marker in init_template:
+                    before, after = init_template.rsplit(marker, 1)
+                    init_template = f"{before.rstrip()}\n\n{memory_block}\n\n{marker}{after}".strip()
+                else:
+                    init_template = f"{init_template}\n\n{memory_block}".strip()
         context_obj: dict[str, Any] = {
             "type": "initial_task",
             "turn": 1,
@@ -741,6 +767,8 @@ class AgentStateMachine:
         }
         if self.skill is not None:
             context_obj["skill"] = self.skill.name
+        if memory_injected:
+            context_obj["memory_injected"] = True
         return f"{init_template}\n\n{json.dumps(context_obj, indent=2, ensure_ascii=False)}\n"
 
     def _build_followup_task(self, task_text: str) -> str:
@@ -1043,6 +1071,13 @@ class AgentStateMachine:
             if self._skill_permission_note:
                 level = "WARN" if self._skill_permission_note.startswith("WARNING:") else "INFO"
                 self.log(level, self._skill_permission_note)
+        if self.use_memory:
+            has_notes = bool(read_memory(self.state_dir, self.sandbox.root).strip())
+            self.log(
+                "INFO",
+                f"Project memory: enabled (max_chars={self.memory_max_chars}, "
+                f"notes={'present' if has_notes else 'empty'})",
+            )
         task_preview = ""
         if self.task_path.exists():
             try:

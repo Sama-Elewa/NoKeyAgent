@@ -30,6 +30,10 @@
   "history": {
     "max_runs_kept": 20
   },
+  "memory": {
+    "use_memory": false,
+    "max_chars": 2000
+  },
   "orchestrator": {
     "poll_interval_ms": 250,
     "capture_timeout_sec": 240,
