@@ -1,18 +1,19 @@
-# Local Web AI Tool Loop (Windows)
+# NoKeyAgent
 
-A lightweight, bidirectional automation loop that connects a **web AI chat UI** (tested with Google Gemini in Mozilla Firefox on Windows) to a **local Python orchestrator** using **AutoHotkey v2** as minimal UI glue.
+Zero-API local tool loop connecting web AI chats (tested with Google Gemini in Mozilla Firefox on Windows) to a local Python orchestrator using AutoHotkey v2 as lightweight UI glue.
 
 No API keys are required. AutoHotkey handles only window focus, pasting prompts, detecting when generation finishes, scrolling, and copying replies. Python owns everything else: state management, atomic file IPC, UTF-8/BOM sanitization, workspace sandboxing, tool dispatch, and circuit breakers.
 
 ## Features
 
 - **Zero-API local tool loop:** Drive a browser chat session with a structured JSON tool protocol (`list_dir`, `read_file`, `write_file`, `replace_in_file`, `run_command`, `ask_user`, `finish`).
+- **Portable out of the box:** Paths in `config/settings.json`, `ahk/bridge.ahk`, and `launch_agent.bat` resolve automatically relative to the repository folder.
 - **Keyboard-based Copy support:** Uses `Shift+Tab` x3 + `Enter` from the chat input box by default, so variable-height responses never break Copy button targeting. Pixel-click Copy mode is still available.
 - **Mode-aware calibration:** `Ctrl+Alt+C` automatically runs a 3-step calibration in `keyboard` copy mode (or 4 steps in `click` mode) and restarts if you switch windows mid-calibration.
-- **Manual clipboard rescue (`Ctrl+Alt+M`):** If someone touches the laptop or auto-copy misses a turn, copy the AI reply manually and press `Ctrl+Alt+M` to cancel any in-flight capture and feed the reply directly into Python (works mid-capture, in `blocked waiting`, `blocked suspended`, and `enter`).
+- **Manual clipboard rescue (`Ctrl+Alt+M`):** If someone touches the laptop or auto-copy misses a turn, copy the AI reply manually and press `Ctrl+Alt+M` to cancel any in-flight capture and feed the reply directly into Python (works mid-capture, in `enter`, `blocked waiting`, and `blocked suspended`).
 - **Workspace sandbox:** File paths are restricted to `workspace/` with checks against `..` traversal, absolute escapes, sibling prefix collisions, symlink escapes, null bytes, and reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
 - **Windows-safe sanitization & atomic IPC:** All IPC writes use `.tmp` + atomic replace (`os.replace` / `FileMove`). Strips UTF-8 BOMs and invisible characters, extracts balanced JSON objects from fenced replies (even when JSON strings contain inner triple backticks), and writes `.bat`/`.cmd` files with CRLF endings while keeping all other files on LF.
-- **7-state orchestrator & circuit breakers:** Tracks `first_run`, turn count, consecutive errors, sandbox violations, and timeouts (terminating timed-out command trees).
+- **7-state orchestrator & circuit breakers:** Tracks `first_run`, turn count, consecutive errors, sandbox violations, and timeouts.
 
 ## Project Structure
 
@@ -21,7 +22,7 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |-- ahk/
 |   `-- bridge.ahk               # AutoHotkey v2 UI glue, hotkeys, calibrator, status poller
 |-- config/
-|   `-- settings.json            # Paths, limits, timeouts, orchestrator & AHK settings
+|   `-- settings.json            # Portable paths, limits, timeouts, orchestrator & AHK settings
 |-- core/
 |   |-- __init__.py
 |   |-- main.py                  # Orchestrator entry point
@@ -42,7 +43,8 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   |-- ahk_calibration.json     # Locked window hwnd, coordinates, idle pixel (runtime)
 |   `-- session.json             # Turn, first_run, error counters, context (runtime)
 |-- workspace/                   # Sandboxed root directory accessible to the AI
-|-- launch_agent.bat             # Starts AHK bridge + Python orchestrator (--fresh option)
+|-- launch_agent.bat             # Auto-detects AHK v2 & Python and starts both (--fresh option)
+|-- local_paths.bat              # Optional gitignored overrides for custom AHK_EXE / PY_EXE
 |-- requirements.txt
 `-- setup_tree.bat
 ```
@@ -56,15 +58,16 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 
 ## Setup
 
-1. **Clone or copy this repository** to a folder of your choice (for example, `C:\Agent`).
+1. **Clone this repository** anywhere on Windows.
 2. **Install Python dependencies** (if any are listed in `requirements.txt`):
    ```bat
    pip install -r requirements.txt
    ```
-3. **Update hardcoded local paths** to match your machine:
-   - `ahk\bridge.ahk`: set `BASE_DIR` to your repo folder (e.g., `BASE_DIR := "C:\Agent"`).
-   - `launch_agent.bat`: update `AHK_EXE`, `AHK_SCRIPT`, `PY_EXE`, `PY_SCRIPT`, `AGENT_DIR`, and `SESSION_FILE`.
-   - `config\settings.json`: verify the `paths` entries (`base_dir`, `workspace_root`, `ipc_dir`, `state_dir`, `log_file`).
+3. **Custom install paths (optional):** `launch_agent.bat` automatically checks `PATH` and standard AutoHotkey v2 / Python install locations. If yours live somewhere custom, create a gitignored `local_paths.bat` next to `launch_agent.bat`:
+   ```bat
+   set "AHK_EXE=D:\Tools\AutoHotkey\v2\AutoHotkey64.exe"
+   set "PY_EXE=D:\Tools\Python\python.exe"
+   ```
 4. **Keep the target chat as the active tab** in its browser window. AutoHotkey switches *windows* (via `hwnd`/title), not background tabs inside a window.
 5. **Write your initial prompt** in `ipc\task.txt`.
 6. **Verify `ipc\prompt_init.txt`** instructs the model to respond with **only one valid JSON object wrapped inside a triple-backtick `json` code fence** (this prevents web UI copy rendering from mangling backslashes, underscores, or `$`).
@@ -82,14 +85,12 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
   launch_agent.bat --fresh
   ```
 
-You can also start the two processes manually:
+You can also start the two processes manually from the repository root:
 
 ```bat
-"C:\Path\To\AutoHotkey64.exe" "C:\Agent\ahk\bridge.ahk"
-"C:\Path\To\python.exe" "C:\Agent\core\main.py"
+"C:\Path\To\AutoHotkey64.exe" "ahk\bridge.ahk"
+python "core\main.py"
 ```
-
-*(Run `main.py` with the repository root as the working directory.)*
 
 ### Calibrate (`Ctrl+Alt+C`)
 
@@ -101,7 +102,7 @@ Hover over the target browser window and press `Ctrl+Alt+C` at each step. Toolti
    - In **`keyboard` copy mode** (default), calibration finishes here (**3/3**) and preserves any previously saved Copy coordinates.
 4. **Step 4 — Copy button (`click` mode only):** Scroll to the bottom, hover over the Copy button, and press `Ctrl+Alt+C`. Saves `copy_btn_x` and `copy_btn_y` (**4/4**).
 
-Recalibrating over a new browser window automatically overwrites `state\ahk_calibration.json` and reloads the config. Remember to run with `--fresh` (or delete `state\session.json`) if switching to a brand-new chat thread.
+Recalibrating over a new browser window automatically overwrites `state\ahk_calibration.json` and reloads the config. Run `launch_agent.bat --fresh` (or delete `state\session.json`) when switching to a brand-new chat thread.
 
 ### Run the Loop
 
@@ -166,10 +167,17 @@ Up to `max_tool_calls_per_turn` calls (default `15`) run sequentially per turn:
 
 ## Configuration (`config\settings.json`)
 
-Key settings inside the `"ahk"` section (merged with overrides from `state\ahk_calibration.json`):
+All paths default to relative values resolved against the repository root (`"."`, `"workspace"`, `"ipc"`, `"state"`, `"logs/agent.log"`), while absolute overrides remain supported.
 
 ```json
 {
+  "paths": {
+    "base_dir": ".",
+    "workspace_root": "workspace",
+    "ipc_dir": "ipc",
+    "state_dir": "state",
+    "log_file": "logs/agent.log"
+  },
   "ahk": {
     "poll_interval_ms": 250,
     "chat_window_title_hint": "Gemini",
@@ -179,7 +187,7 @@ Key settings inside the `"ahk"` section (merged with overrides from `state\ahk_c
     "response_timeout_ms": 180000,
     "post_stop_delay_ms": 250,
     "scroll_end_key": "End",
-    "scroll_settle_ms": 750,
+    "scroll_settle_ms": 1000,
     "copy_mode": "keyboard",
     "copy_anchor": "chat_input",
     "copy_focus_key": "Tab",
@@ -199,40 +207,21 @@ Key settings inside the `"ahk"` section (merged with overrides from `state\ahk_c
 
 Other top-level sections:
 
-- **`paths`:** `base_dir`, `workspace_root`, `ipc_dir`, `state_dir`, `log_file`.
 - **`enter`:** `keyword_regex`, `capture_selection`.
-- **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`.
+- **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `auto_exit_on_finish`.
 - **`limits`:** `max_turns`, `max_consecutive_errors`, `max_tool_calls_per_turn`, command timeouts, stdout/stderr truncation limits, `max_file_read_lines`, `max_list_dir_entries`, `max_list_dir_depth`.
 
 ## Troubleshooting
 
 - **Wrong window gets pasted into (or nothing happens):** `bridge.ahk` locks onto `chat_hwnd` in `state\ahk_calibration.json` first, falling back to `chat_window_title_hint`. Run `Ctrl+Alt+C` on the window you want to target (keep that chat as the active tab). Closing and reopening a browser window changes its `hwnd`.
-- **Scrolling (`End`) does not reach the bottom:**
-  - Make sure `scroll_click_x`/`scroll_click_y` lands inside the open message column, not the sidebar.
-  - If using `"scroll_end_key": "NumpadEnd"` with NumLock **on**, it sends `1` instead of navigating. Switch to `"End"`.
-  - Increase `scroll_settle_ms` (e.g., `750`-`1000`) if Firefox smooth scrolling is still moving when Copy runs.
-- **Keyboard Copy misses the Copy button:** Web UIs occasionally add or remove toolbar icons (e.g., sources/canvas buttons). Adjust `copy_focus_steps` (e.g., `2` or `4`) in `config\settings.json` and press `Ctrl+Alt+R`. Note that `bridge.ahk` uses `SendEvent` + `{Blind}` so `Shift` stays held across all presses.
+- **Scrolling (`End`) does not reach the bottom:** Make sure `scroll_click_x`/`scroll_click_y` lands inside the open message column (not the sidebar), use `"End"` instead of `"NumpadEnd"` when NumLock is on, and raise `scroll_settle_ms` if smooth scrolling is still moving.
+- **Keyboard Copy misses the Copy button:** Adjust `copy_focus_steps` (e.g., `2` or `4`) in `config\settings.json` and press `Ctrl+Alt+R`.
 - **Auto-copy failed or someone moved the mouse:** Copy the latest AI reply in the browser and press `Ctrl+Alt+M` to feed it directly into `ipc\incoming.json` and continue without re-sending the prompt.
 - **`protocol_error` on valid-looking JSON:** Make sure `ipc\prompt_init.txt` requires a triple-backtick `json` fence, and confirm `core\sanitizer.py` uses balanced-brace extraction rather than a non-greedy regex.
-- **Batch file errors:** `write_file` enforces CRLF line endings for `.bat`/`.cmd` files automatically. Double-check `pause` lines if double-clicking `launch_agent.bat` closes the window too quickly.
 
-## Publishing to GitHub (Recommended `.gitignore`)
+## Publishing to GitHub (`.gitignore`)
 
-Avoid committing local session state, window handles, logs, or sandboxed outputs:
-
-```gitignore
-state/session.json
-state/ahk_calibration.json
-logs/*.log
-ipc/outgoing.txt
-ipc/incoming.json
-ipc/status.json
-ipc/ahk_event.json
-workspace/*
-__pycache__/
-*.pyc
-*.tmp
-```
+The included `.gitignore` excludes local session state, window handles, logs, runtime IPC files, sandbox outputs, and optional `local_paths.bat` overrides.
 
 ## Safety Notes
 
