@@ -24,7 +24,7 @@ class TestLaunchAgentBat(unittest.TestCase):
             "setlocal EnableExtensions\r\n"
             "set \"AGENT_DIR=%~dp0\"\r\n"
             + section.replace("\r\n", "\n").replace("\n", "\r\n")
-            + "echo RESULT FRESH=%FRESH% WS=\"%WORKSPACE_DIR%\" MODE=%MODE% WF=%WORKFLOW%\r\n"
+            + "echo RESULT FRESH=%FRESH% WS=\"%WORKSPACE_DIR%\" MODE=%MODE% WF=%WORKFLOW% SKILL=%SKILL% LIST=%LIST_SKILLS%\r\n"
             + "exit /b 0\r\n"
         )
 
@@ -59,32 +59,36 @@ class TestLaunchAgentBat(unittest.TestCase):
                 )
 
             cases = [
-                ([], 0, 'RESULT FRESH=0 WS="" MODE= WF='),
-                (["--fresh"], 0, 'RESULT FRESH=1 WS="" MODE= WF='),
-                (["--workspace", str(target)], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF='),
-                (["--fresh", "--workspace", str(target)], 0, f'RESULT FRESH=1 WS="{target}" MODE= WF='),
-                (["--workspace", str(target), "--fresh"], 0, f'RESULT FRESH=1 WS="{target}" MODE= WF='),
-                (["--workspace", "my proj"], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF='),
-                (["--workspace", f"{target}\\"], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF='),
-                (["--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded WF='),
-                (["--mode", "READ_ONLY"], 0, 'RESULT FRESH=0 WS="" MODE=read_only WF='),
-                (["--workflow", "ASK"], 0, 'RESULT FRESH=0 WS="" MODE= WF=ask'),
-                (["--workflow", "plan", "--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded WF=plan'),
+                ([], 0, 'RESULT FRESH=0 WS="" MODE= WF= SKILL= LIST=0'),
+                (["--fresh"], 0, 'RESULT FRESH=1 WS="" MODE= WF= SKILL= LIST=0'),
+                (["--list-skills"], 0, 'RESULT FRESH=0 WS="" MODE= WF= SKILL= LIST=1'),
+                (["--skill", "folder_brief"], 0, 'RESULT FRESH=0 WS="" MODE= WF= SKILL=folder_brief LIST=0'),
+                (["--workspace", str(target)], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF= SKILL= LIST=0'),
+                (["--fresh", "--workspace", str(target)], 0, f'RESULT FRESH=1 WS="{target}" MODE= WF= SKILL= LIST=0'),
+                (["--workspace", str(target), "--fresh"], 0, f'RESULT FRESH=1 WS="{target}" MODE= WF= SKILL= LIST=0'),
+                (["--workspace", "my proj"], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF= SKILL= LIST=0'),
+                (["--workspace", f"{target}\\"], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF= SKILL= LIST=0'),
+                (["--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded WF= SKILL= LIST=0'),
+                (["--mode", "READ_ONLY"], 0, 'RESULT FRESH=0 WS="" MODE=read_only WF= SKILL= LIST=0'),
+                (["--workflow", "ASK"], 0, 'RESULT FRESH=0 WS="" MODE= WF=ask SKILL= LIST=0'),
+                (["--workflow", "plan", "--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded WF=plan SKILL= LIST=0'),
                 (
                     ["--mode", "AUTO", "--workspace", str(target), "--fresh"],
                     0,
-                    f'RESULT FRESH=1 WS="{target}" MODE=auto WF=',
+                    f'RESULT FRESH=1 WS="{target}" MODE=auto WF= SKILL= LIST=0',
                 ),
                 (
-                    ["--fresh", "--mode", "guarded", "--workspace", str(target), "--workflow", "DO"],
+                    ["--fresh", "--mode", "guarded", "--workspace", str(target), "--workflow", "DO", "--skill", "debug_project"],
                     0,
-                    f'RESULT FRESH=1 WS="{target}" MODE=guarded WF=do',
+                    f'RESULT FRESH=1 WS="{target}" MODE=guarded WF=do SKILL=debug_project LIST=0',
                 ),
                 (["--workspace"], 1, "Missing path after --workspace"),
                 (["--mode"], 1, "Missing value after --mode"),
                 (["--mode", "yolo"], 1, "Invalid --mode value"),
                 (["--workflow"], 1, "Missing value after --workflow"),
                 (["--workflow", "brainstorm"], 1, "Invalid --workflow value"),
+                (["--skill"], 1, "Missing value after --skill"),
+                (["--list-skills", "--skill", "folder_brief"], 1, "cannot be combined with --skill"),
                 (["--workspace", str(base / "missing_dir")], 1, "Workspace folder does not exist"),
                 (["--bogus"], 1, "Unknown argument"),
             ]

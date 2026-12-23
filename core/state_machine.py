@@ -11,6 +11,12 @@ from typing import Any, Callable
 from core.history import DEFAULT_MAX_RUNS_KEPT, RunHistory, format_run_summary
 from core.permissions import PermissionGate, parse_permissions_config
 from core.sandbox import WorkspaceSandbox
+from core.skills import (
+    Skill,
+    format_skill_summary,
+    load_skill,
+    resolve_skill_preset,
+)
 from core.sanitizer import (
     atomic_write_json,
     atomic_write_text,
@@ -176,6 +182,8 @@ class AgentStateMachine:
         workflow_override: str | None = None,
         input_fn: Callable[[str], str] | None = None,
         output_fn: Callable[[str], Any] | None = None,
+        skill: Skill | str | None = None,
+        skills_dir: Path | str | None = None,
     ) -> None:
         self.settings = settings
         paths = settings["paths"]
@@ -185,10 +193,24 @@ class AgentStateMachine:
         self.orch = settings["orchestrator"]
         self.ahk_cfg = settings["ahk"]
 
-        raw_wf = workflow_override if workflow_override is not None else settings.get("workflow", "do")
-        self.workflow: str = normalize_workflow(raw_wf)
-
         repo_root = Path(__file__).resolve().parent.parent
+        if skill is None:
+            self.skill: Skill | None = None
+        elif isinstance(skill, Skill):
+            self.skill = skill
+        else:
+            resolved_skills_dir = (
+                Path(skills_dir) if skills_dir is not None else (repo_root / "skills")
+            )
+            self.skill = load_skill(skill, skills_dir=resolved_skills_dir)
+
+        if workflow_override is not None:
+            self.workflow: str = normalize_workflow(workflow_override)
+        elif self.skill is not None:
+            self.workflow = normalize_workflow(self.skill.default_workflow)
+        else:
+            self.workflow = normalize_workflow(settings.get("workflow", "do"))
+
         raw_base = Path(paths.get("base_dir", "."))
         base_dir = raw_base if raw_base.is_absolute() else (repo_root / raw_base).resolve()
 
@@ -197,19 +219,25 @@ class AgentStateMachine:
             return p if p.is_absolute() else (base_dir / p).resolve()
 
         if permission_gate is not None:
-            target_preset = permission_gate.preset
+            raw_preset = permission_gate.preset
             target_overrides = dict(permission_gate.overrides)
             io_in = input_fn if input_fn is not None else permission_gate._input_fn
             io_out = output_fn if output_fn is not None else permission_gate._output_fn
         else:
-            target_preset, target_overrides = parse_permissions_config(
+            raw_preset, target_overrides = parse_permissions_config(
                 settings.get("permissions"), mode_override=mode_override
             )
             io_in = input_fn if input_fn is not None else input
             io_out = output_fn if output_fn is not None else print
 
+        target_preset, skill_note = resolve_skill_preset(
+            raw_preset,
+            self.skill,
+            explicit_mode=(mode_override is not None),
+        )
         self._target_preset: str = target_preset
         self._target_overrides: dict[str, str] = target_overrides
+        self._skill_permission_note: str = skill_note
         self._input_fn: Callable[[str], str] = io_in
         self._output_fn: Callable[[str], Any] = io_out
 
@@ -217,7 +245,7 @@ class AgentStateMachine:
             self.permission_gate = _build_read_only_gate(
                 self._target_overrides, self._input_fn, self._output_fn
             )
-        elif permission_gate is not None:
+        elif permission_gate is not None and self._target_preset == permission_gate.preset:
             self.permission_gate = permission_gate
         else:
             self.permission_gate = PermissionGate(
@@ -489,7 +517,15 @@ class AgentStateMachine:
                 init_template = f"{before.rstrip()}\n\n{addendum}\n\n{marker}{after}".strip()
             else:
                 init_template = f"{init_template}\n\n{addendum}".strip()
-        context_obj = {
+        if self.skill is not None:
+            skill_block = self.skill.prompt.strip()
+            marker = "--- INITIAL CONTEXT ---"
+            if marker in init_template:
+                before, after = init_template.rsplit(marker, 1)
+                init_template = f"{before.rstrip()}\n\n{skill_block}\n\n{marker}{after}".strip()
+            else:
+                init_template = f"{init_template}\n\n{skill_block}".strip()
+        context_obj: dict[str, Any] = {
             "type": "initial_task",
             "turn": 1,
             "workflow": self.workflow,
@@ -498,10 +534,12 @@ class AgentStateMachine:
             "enter_context": self.session.get("enter_context", {}),
             "task": task_text,
         }
+        if self.skill is not None:
+            context_obj["skill"] = self.skill.name
         return f"{init_template}\n\n{json.dumps(context_obj, indent=2, ensure_ascii=False)}\n"
 
     def _build_followup_task(self, task_text: str) -> str:
-        obj = {
+        obj: dict[str, Any] = {
             "type": "new_task",
             "turn": int(self.session.get("turn", 0)) + 1,
             "workflow": self.workflow,
@@ -510,7 +548,20 @@ class AgentStateMachine:
             "enter_context": self.session.get("enter_context", {}),
             "task": task_text,
         }
+        if self.skill is not None:
+            obj["skill"] = self.skill.name
         return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+    def format_active_skill_summary(self) -> str:
+        if self.skill is None:
+            return ""
+        return format_skill_summary(
+            self.skill,
+            effective_workflow=self.workflow,
+            active_preset=self.permission_gate.preset,
+            target_preset=self._target_preset,
+            permission_note=self._skill_permission_note,
+        )
 
     def _transition_plan_to_do(self) -> None:
         """Switch workflow from 'plan' to 'do' under the user's chosen permission preset."""
@@ -684,6 +735,16 @@ class AgentStateMachine:
             )
         else:
             self.log("INFO", f"Workflow: {self.workflow}")
+        if self.skill is not None:
+            self.log(
+                "INFO",
+                f"Skill: {self.skill.name} (default_workflow={self.skill.default_workflow}, "
+                f"recommended_preset={self.skill.recommended_preset}, "
+                f"needs_commands={self.skill.needs_commands})",
+            )
+            if self._skill_permission_note:
+                level = "WARN" if self._skill_permission_note.startswith("WARNING:") else "INFO"
+                self.log(level, self._skill_permission_note)
         task_preview = ""
         if self.task_path.exists():
             try:

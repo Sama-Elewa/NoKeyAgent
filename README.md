@@ -31,8 +31,14 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   |-- permissions.py           # Permission presets, overrides & inline console approvals
 |   |-- sandbox.py               # WorkspaceSandbox path enforcement
 |   |-- sanitizer.py             # BOM/invisible stripping, JSON extraction, atomic I/O
+|   |-- skills.py                # Declarative skill loader, validator & summaries
 |   |-- state_machine.py         # 7-state execution loop & IPC handshake
 |   `-- tools.py                 # ToolDispatcher & payload schema validation
+|-- skills/                      # Built-in declarative skills (skill.json + prompt.md)
+|   |-- debug_project/
+|   |-- draft_from_notes/
+|   |-- folder_brief/
+|   `-- tidy_folder_plan/
 |-- ipc/
 |   |-- prompt_init.txt          # System prompt template sent once on first_run
 |   |-- task.txt                 # Your task instructions (input)
@@ -247,6 +253,22 @@ Orthogonal to `--mode` (defaults to `do` so existing launches behave identically
 - **`ask`:** Forces `read_only` permissions and injects an addendum directing the model to inspect files with `list_dir` / `search_files` / `read_file`, cite relative filenames + line numbers, and call `finish`.
 - **`plan`:** Starts `read_only` and asks the model to submit a structured plan (steps, files to read, files to change, commands needed, risks) via `ask_user`. Approving (`[y]`) transitions automatically to `do` under your chosen `--mode` (`guarded` or `auto`) without restarting; declining (`[e]`) sends feedback back and keeps the session in `plan` (`read_only`).
 - **`do`:** Standard execution using the chosen `--mode` preset.
+
+### Built-In Skills (`--list-skills`, `--skill <name>`)
+
+Declarative skills live under `skills/<name>/` with two files only (no executable code):
+
+- `skill.json`: `name`, `description`, `default_workflow`, `recommended_preset`, `declares_read`, `declares_write`, `needs_commands`.
+- `prompt.md`: concise instructions appended before the initial context JSON.
+
+```bat
+python core\main.py --list-skills
+launch_agent.bat --list-skills
+launch_agent.bat --fresh --skill folder_brief --workspace "D:\Projects\my_app"
+launch_agent.bat --fresh --skill debug_project --workspace "D:\Projects\my_app"
+```
+
+Before starting a run with `--skill`, NoKeyAgent prints what the skill can read, what it can change, and whether it uses commands. When `--mode` is omitted, it tightens overly permissive presets (e.g. `auto` -> `read_only` or `guarded`) and never silently upgrades a more restrictive preset like `read_only`.
 
 ### Automatic Backups, Undo & Run History (`history`)
 

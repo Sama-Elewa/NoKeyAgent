@@ -17,7 +17,28 @@ from core.history import (
 )
 from core.permissions import VALID_PRESETS
 from core.sanitizer import safe_read_json
+from core.skills import (
+    DEFAULT_SKILLS_DIR,
+    SkillError,
+    format_skills_table,
+    list_skills,
+    load_skill,
+)
 from core.state_machine import AgentStateMachine, VALID_WORKFLOWS
+
+
+class _TrackWorkflowAction(argparse.Action):
+    """Store workflow value and mark that --workflow was explicitly provided."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_workflow_explicit", True)
 
 
 def resolve_state_dir(settings: dict[str, Any], repo_root: Path = BASE_DIR) -> Path:
@@ -92,13 +113,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--workflow",
         choices=VALID_WORKFLOWS,
         default="do",
+        action=_TrackWorkflowAction,
         help=(
             "Workflow mode (orthogonal to --mode): ask (read-only Q&A), plan "
             "(read-only until plan approved via console, then switches to do under --mode), "
             "or do (standard execution, default)."
         ),
     )
+    parser.add_argument(
+        "--skill",
+        default=None,
+        metavar="NAME",
+        help="Load a declarative built-in skill from skills/<NAME>/ before starting the run.",
+    )
     history_group = parser.add_mutually_exclusive_group()
+    history_group.add_argument(
+        "--list-skills",
+        action="store_true",
+        help="List available declarative skills under skills/ and exit.",
+    )
     history_group.add_argument(
         "--list-runs",
         action="store_true",
@@ -146,6 +179,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Could not read valid JSON from {settings_path}", file=sys.stderr)
         return 1
 
+    if args.list_skills:
+        if args.skill is not None:
+            print("ERROR: --list-skills cannot be combined with --skill.", file=sys.stderr)
+            return 1
+        if args.dry_run or args.force:
+            print("ERROR: --dry-run and --force require --undo-run or --undo-last.", file=sys.stderr)
+            return 1
+        try:
+            skills = list_skills(DEFAULT_SKILLS_DIR)
+        except SkillError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(format_skills_table(skills))
+        return 0
+
     if args.list_runs:
         state_dir = resolve_state_dir(settings)
         print(format_runs_table(list_runs(state_dir)))
@@ -177,16 +225,31 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --dry-run and --force require --undo-run or --undo-last.", file=sys.stderr)
         return 1
 
+    selected_skill = None
+    if args.skill is not None:
+        try:
+            selected_skill = load_skill(args.skill, skills_dir=DEFAULT_SKILLS_DIR)
+        except SkillError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    workflow_override = (
+        args.workflow if getattr(args, "_workflow_explicit", False) else None
+    )
     try:
         machine = AgentStateMachine(
             settings,
             workspace_override=args.workspace,
             mode_override=args.mode,
-            workflow_override=args.workflow,
+            workflow_override=workflow_override,
+            skill=selected_skill,
         )
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if machine.skill is not None:
+        print(machine.format_active_skill_summary(), flush=True)
 
     try:
         machine.run()

@@ -1,0 +1,15 @@
+{
+  "name": "debug_project",
+  "description": "Inspect code, reproduce or locate errors, propose minimal edits, and run tests.",
+  "default_workflow": "plan",
+  "recommended_preset": "guarded",
+  "declares_read": [
+    "Project layout (list_dir)",
+    "Code and error searches (search_files)",
+    "Source files, logs, and test suites (read_file)"
+  ],
+  "declares_write": [
+    "Minimal targeted edits to source or test files after plan approval"
+  ],
+  "needs_commands": true
+}

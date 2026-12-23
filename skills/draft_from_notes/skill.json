@@ -1,0 +1,15 @@
+{
+  "name": "draft_from_notes",
+  "description": "Read selected notes or docs and draft a new report, checklist, or brief.",
+  "default_workflow": "plan",
+  "recommended_preset": "guarded",
+  "declares_read": [
+    "Directory listings (list_dir)",
+    "Text search matches in notes/docs (search_files)",
+    "Selected notes, text, and optional .docx/.pdf files (read_file)"
+  ],
+  "declares_write": [
+    "New draft report, checklist, or brief file inside the workspace"
+  ],
+  "needs_commands": false
+}

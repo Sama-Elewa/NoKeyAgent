@@ -1,0 +1,14 @@
+{
+  "name": "tidy_folder_plan",
+  "description": "Propose a folder organization or rename plan before making any changes.",
+  "default_workflow": "plan",
+  "recommended_preset": "guarded",
+  "declares_read": [
+    "Directory layout and filenames (list_dir)",
+    "Light content inspection for ambiguous files (search_files, read_file)"
+  ],
+  "declares_write": [
+    "Approved folder creation, file moves, or renames only after plan approval"
+  ],
+  "needs_commands": true
+}

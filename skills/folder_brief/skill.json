@@ -1,0 +1,13 @@
+{
+  "name": "folder_brief",
+  "description": "Inspect a folder and produce a cited read-only summary.",
+  "default_workflow": "ask",
+  "recommended_preset": "read_only",
+  "declares_read": [
+    "Directory listings (list_dir)",
+    "Text search matches (search_files)",
+    "Text and optional .docx/.pdf files (read_file)"
+  ],
+  "declares_write": [],
+  "needs_commands": false
+}
