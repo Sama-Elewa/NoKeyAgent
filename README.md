@@ -4,6 +4,27 @@ Zero-API local tool loop connecting web AI chats (tested with Google Gemini in M
 
 No API keys are required. AutoHotkey handles only window focus, pasting prompts, detecting when generation finishes, and copying replies. Python owns everything else: state management, atomic file IPC, UTF-8/BOM sanitization, workspace sandboxing, tool dispatch, and circuit breakers.
 
+## New Here? Start With This
+
+NoKeyAgent lets a web-based AI chat work with files and commands in a folder on your Windows computer. It sends prompts to the browser chat you already use, reads the reply, and runs the AI's requested tools through a local Python program. It does not download or run a local AI model, and it does not need an API key. **Google Gemini in Mozilla Firefox on Windows is the only browser/chat setup included and tested out of the box.**
+
+### First Run
+
+1. **Install the prerequisites:** Windows 10 or 11, Python 3.10 or newer, AutoHotkey v2, and Firefox. Sign in to Google Gemini in Firefox and leave its chat tab open. See [Prerequisites](#prerequisites) for details.
+2. **Get the project:** Clone this repository or download and extract its ZIP file. Open the project folder in File Explorer.
+3. **Choose what the AI can work on:** By default, its file tools are limited to the repository's `workspace/` folder. To work on another existing folder, use the `--workspace "D:\path\to\your\project"` launch option. Keep the NoKeyAgent program files outside the chosen workspace.
+4. **Write your task:** Open `ipc\task.txt` and enter what you want the AI to do. For example: `Summarize the Python files in this folder and suggest improvements.`
+5. **Start safely:** From the project folder, double-click `launch_agent.bat` or run this in Command Prompt:
+   ```bat
+   launch_agent.bat --fresh --mode guarded
+   ```
+   The `guarded` mode lets the AI inspect files automatically but asks before it changes files or runs commands. Before your first task, focus the Gemini browser window and press **`Ctrl+Alt+C`** for each of the two calibration steps shown by the tooltips: first hover over the chat input, then (while Gemini is idle) hover over its Stop/Send button area. When calibration is complete, focus the Gemini window and press **`Ctrl+Alt+S`** to start the task.
+6. **Stay with the run:** Leave the mouse and keyboard alone while NoKeyAgent enters prompts and copies replies. Review approval prompts in the console when using `guarded` mode. The run finishes when the AI is done, or pauses for your answer if it asks a question. For a new browser chat thread, open that thread in Gemini and start NoKeyAgent with `--fresh` again.
+
+**Prefer a window instead of the console?** Run `launch_agent.bat --gui`. The GUI lets you choose a workspace, task, workflow, permission mode, and skill, and provides live run status, calibration, project memory, saved routines, logs, and run history/undo.
+
+**Before allowing changes:** `run_command` runs real commands with your Windows user privileges. Start with `guarded` (or `read_only` if you only want inspection), use a workspace you are comfortable letting the AI access, and review the [Safety Notes](#safety-notes).
+
 ## Features
 
 - **Zero-API local tool loop:** Drive a browser chat session with a structured JSON tool protocol (`list_dir`, `search_files`, `read_file`, `write_file`, `replace_in_file`, `run_command`, `ask_user`, `finish`).
@@ -14,6 +35,10 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 - **Workspace sandbox:** File paths are restricted to `workspace/` with checks against `..` traversal, absolute escapes, sibling prefix collisions, symlink escapes, null bytes, and reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
 - **Windows-safe sanitization & atomic IPC:** All IPC writes use `.tmp` + atomic replace (`os.replace` / `FileMove`). Strips UTF-8 BOMs and invisible characters, extracts balanced JSON objects from fenced replies (even when JSON strings contain inner triple backticks), and writes `.bat`/`.cmd` files with CRLF endings while keeping all other files on LF.
 - **7-state orchestrator & circuit breakers:** Tracks `first_run`, turn count, consecutive errors, sandbox violations, and timeouts.
+- **Desktop control GUI:** Choose a workspace, task, workflow, permission mode, and skill; monitor live status and logs; calibrate the browser; and manage memory, saved routines, and run history/undo.
+- **Optional project memory:** Keep editable, workspace-specific notes outside the project folder and opt in to including a size-limited copy in the initial prompt.
+- **Reusable saved routines:** Save task templates with a workspace, workflow, permission preset, optional skill, and memory setting, then explicitly launch them from the CLI or GUI.
+- **Undo and run history:** Inspect prior runs, restore pre-edit backups, and remove newly created files that have not been modified since the run.
 
 ## Project Structure
 
@@ -29,10 +54,13 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   |-- __init__.py
 |   |-- doc_reader.py            # Optional read-only .docx / .pdf text extraction
 |   |-- doctor.py                # Local environment, schema, profile, calibration & IPC diagnostics
+|   |-- gui.py                   # Lightweight tkinter desktop control window
 |   |-- history.py               # Pre-edit backups, created-file manifest, JSONL ledger & undo
 |   |-- main.py                  # Orchestrator entry point
+|   |-- memory.py                # Opt-in, workspace-specific Markdown project memory
 |   |-- permissions.py           # Permission presets, overrides & inline console approvals
 |   |-- profiles.py              # Browser profile loader, validator & override merge logic
+|   |-- routines.py              # Validation and management for saved manual routines
 |   |-- sandbox.py               # WorkspaceSandbox path enforcement
 |   |-- sanitizer.py             # BOM/invisible stripping, JSON extraction, atomic I/O
 |   |-- skills.py                # Declarative skill loader, validator & summaries
@@ -56,12 +84,14 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   |-- ahk_calibration.json     # Locked window hwnd, coordinates, idle pixel (runtime)
 |   |-- backups/                 # Per-run pre-edit snapshots & manifest.json (gitignored)
 |   |-- history/                 # Per-run JSONL tool ledger logs (gitignored)
+|   |-- memory/                  # Optional workspace-specific Markdown notes (gitignored)
+|   |-- routines/                # Saved manual task routines (gitignored)
 |   `-- session.json             # Turn, first_run, error counters, context (runtime)
 |-- workspace/                   # Sandboxed root directory accessible to the AI
 |-- launch_agent.bat             # Auto-detects AHK v2 & Python and starts both (--fresh option)
 |-- local_paths.bat              # Optional gitignored overrides for custom AHK_EXE / PY_EXE
 |-- requirements.txt
-`-- setup_tree.bat
+`-- setup_tree.bat               # Referenced by older setup notes; not included in this checkout
 ```
 
 ## Prerequisites
@@ -307,6 +337,40 @@ launch_agent.bat --fresh --skill debug_project --workspace "D:\Projects\my_app"
 ```
 
 Before starting a run with `--skill`, NoKeyAgent prints what the skill can read, what it can change, and whether it uses commands. When `--mode` is omitted, it tightens overly permissive presets (e.g. `auto` -> `read_only` or `guarded`) and never silently upgrades a more restrictive preset like `read_only`.
+
+### Desktop GUI (`--gui`)
+
+Start the desktop control window alongside the AutoHotkey bridge:
+
+```bat
+launch_agent.bat --gui
+```
+
+In the GUI, choose the workspace, task, workflow (`Ask`, `Plan`, or `Do`), permission mode, and optional skill before starting a run. The **Live Run View** shows the current state, turn, workspace boundary, plan/step, and log output. The other tabs let you edit optional project memory and save, load, run, or delete manual routines. Quick actions include calibration, diagnostics, log access, run history, and undo. The GUI starts a run automatically when calibration is available; otherwise calibrate the browser first.
+
+### Project Memory
+
+Project memory is an editable Markdown note stored under `state\memory\`, keyed to the selected workspace and kept outside that workspace. It is **off by default**; when enabled, up to `memory.max_chars` (default `2000`) is included as reference in the initial prompt. Memory does not override permissions or workflow settings. Edit it in the GUI's **Project Memory** tab or use these CLI commands:
+
+```bat
+python core\main.py --show-memory --workspace "D:\Projects\my_app"
+python core\main.py --edit-memory --workspace "D:\Projects\my_app"
+python core\main.py --clear-memory --workspace "D:\Projects\my_app"
+launch_agent.bat --fresh --use-memory --workspace "D:\Projects\my_app"
+```
+
+The `--workspace` option should identify the same folder whose notes you want to view or edit. `--use-memory` opts in for a run, and `--no-memory` disables memory for that run even if enabled in settings.
+
+### Saved Manual Routines
+
+Save a task setup from the GUI's **Saved Routines** tab, including its task template, workspace, workflow, permission preset, optional skill, and memory choice. Routines are stored under `state\routines\` and run only when you explicitly select **Run Selected Routine** in the GUI or invoke them from the command line:
+
+```bat
+python core\main.py --list-routines
+launch_agent.bat --run-routine folder_review
+```
+
+A routine honors its saved permission preset and does not silently approve writes or commands. Routines are manual recipes; scheduled or unattended runs are **not implemented**.
 
 ### Automatic Backups, Undo & Run History (`history`)
 
