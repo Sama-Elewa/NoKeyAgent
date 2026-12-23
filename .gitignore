@@ -1,5 +1,7 @@
 state/session.json
 state/ahk_calibration.json
+state/backups/
+state/history/
 logs/*.log
 ipc/outgoing.txt
 ipc/incoming.json

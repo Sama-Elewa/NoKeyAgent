@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.history import BackupError, RunHistory
 from core.permissions import PermissionGate, PermissionPreview
 from core.sandbox import SandboxError, WorkspaceSandbox
 from core.sanitizer import (
@@ -101,10 +102,49 @@ class ToolDispatcher:
         sandbox: WorkspaceSandbox,
         limits: dict[str, Any],
         permission_gate: PermissionGate | None = None,
+        run_history: RunHistory | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.limits = limits
         self.permission_gate = permission_gate
+        self.run_history = run_history
+        self._current_turn = 0
+        self._last_change: tuple[str, str] | None = None
+
+    def _log_history_call(
+        self,
+        *,
+        turn: int,
+        call_id: str,
+        tool: str,
+        args: dict[str, Any],
+        permission_decision: str,
+        ok: bool,
+        changed_path: str | None = None,
+        change_kind: str | None = None,
+        data: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        if self.run_history is None:
+            return
+        active_mode = self.permission_gate.preset if self.permission_gate is not None else "auto"
+        try:
+            self.run_history.record_tool_call(
+                turn=turn,
+                call_id=call_id,
+                tool=tool,
+                args=args,
+                permission_decision=permission_decision,
+                ok=ok,
+                changed_path=changed_path,
+                change_kind=change_kind,
+                data=data,
+                error=error,
+                workspace_root=self.sandbox.root,
+                mode=active_mode,
+            )
+        except OSError:
+            pass
 
     def _build_permission_preview(
         self, tool: str, args: dict[str, Any]
@@ -249,164 +289,296 @@ class ToolDispatcher:
 
         return None, None
 
-    def execute_batch(self, calls: list[dict[str, Any]]) -> BatchOutcome:
+    def execute_batch(self, calls: list[dict[str, Any]], turn: int = 0) -> BatchOutcome:
         results: list[dict[str, Any]] = []
         error_parts: list[str] = []
         had_sandbox_error = False
         had_denial = False
         gate = self.permission_gate
         check_permissions = gate is not None and not gate.is_passthrough
+        turn_num = max(0, int(turn))
+        self._current_turn = turn_num
 
-        for call in calls:
-            call_id = call["id"]
-            tool = call["tool"]
-            args = call["args"]
+        try:
+            for call in calls:
+                call_id = call["id"]
+                tool = call["tool"]
+                args = call["args"]
+                perm_decision = "allow"
+                self._last_change = None
 
-            try:
-                if tool == "ask_user":
-                    question = args.get("question")
-                    if not isinstance(question, str) or not question.strip():
-                        raise ValueError("'question' must be a non-empty string.")
-                    options_raw = args.get("options", [])
-                    if options_raw is None:
-                        options_raw = []
-                    if not isinstance(options_raw, list) or not all(isinstance(o, str) for o in options_raw):
-                        raise ValueError("'options' must be an array of strings.")
-                    clean_q = strip_bom_and_invisible(question).strip()
-                    clean_opts = [strip_bom_and_invisible(o).strip() for o in options_raw]
-                    results.append(
-                        {"id": call_id, "tool": tool, "ok": True, "data": {"paused_for_user": True}}
-                    )
-                    return BatchOutcome(
-                        results=results,
-                        control="ask_user",
-                        control_payload={"question": clean_q, "options": clean_opts},
-                        had_sandbox_error=had_sandbox_error,
-                        had_denial=had_denial,
-                    )
-
-                if tool == "finish":
-                    summary = args.get("summary")
-                    if not isinstance(summary, str) or not summary.strip():
-                        raise ValueError("'summary' must be a non-empty string.")
-                    clean_summary = strip_bom_and_invisible(summary).strip()
-                    results.append(
-                        {"id": call_id, "tool": tool, "ok": True, "data": {"summary": clean_summary}}
-                    )
-                    return BatchOutcome(
-                        results=results,
-                        control="finish",
-                        control_payload={"summary": clean_summary},
-                        had_sandbox_error=had_sandbox_error,
-                        had_denial=had_denial,
-                    )
-
-                if check_permissions:
-                    assert gate is not None
-                    policy = gate.policy_for(tool)
-                    if policy == "deny":
-                        decision = gate.check_and_prompt(tool, args)
-                        had_denial = True
+                try:
+                    if tool == "ask_user":
+                        question = args.get("question")
+                        if not isinstance(question, str) or not question.strip():
+                            raise ValueError("'question' must be a non-empty string.")
+                        options_raw = args.get("options", [])
+                        if options_raw is None:
+                            options_raw = []
+                        if not isinstance(options_raw, list) or not all(isinstance(o, str) for o in options_raw):
+                            raise ValueError("'options' must be an array of strings.")
+                        clean_q = strip_bom_and_invisible(question).strip()
+                        clean_opts = [strip_bom_and_invisible(o).strip() for o in options_raw]
+                        res_data = {"paused_for_user": True}
                         results.append(
-                            {
-                                "id": call_id,
-                                "tool": tool,
-                                "ok": False,
-                                "denied_by_policy": True,
-                                "error": decision.reason,
-                                "data": {
-                                    "denied_by_policy": True,
-                                    "mode": gate.preset,
-                                    "reason": decision.reason,
-                                },
-                            }
+                            {"id": call_id, "tool": tool, "ok": True, "data": res_data}
                         )
-                        continue
-                    if policy == "ask":
-                        preview, imm_err = self._build_permission_preview(tool, args)
-                        if imm_err is not None:
-                            err_msg = str(imm_err.get("error", "failed"))
-                            error_parts.append(f"{tool}:{err_msg[:160]}")
-                            results.append(
-                                {
-                                    "id": call_id,
-                                    "tool": tool,
-                                    "ok": False,
-                                    "data": imm_err,
-                                    "error": err_msg,
-                                }
-                            )
-                            continue
-                        decision = gate.check_and_prompt(tool, args, preview=preview)
-                        if decision.decision == "abort":
-                            reason = decision.reason or "Aborted by user at permission prompt."
-                            results.append(
-                                {
-                                    "id": call_id,
-                                    "tool": tool,
-                                    "ok": False,
-                                    "denied_by_user": True,
-                                    "aborted_by_user": True,
-                                    "error": reason,
-                                }
-                            )
-                            return BatchOutcome(
-                                results=results,
-                                control="abort",
-                                control_payload={"reason": reason},
-                                had_sandbox_error=had_sandbox_error,
-                                had_denial=True,
-                            )
-                        if decision.decision == "deny_user":
+                        self._log_history_call(
+                            turn=turn_num,
+                            call_id=call_id,
+                            tool=tool,
+                            args=args,
+                            permission_decision="allow",
+                            ok=True,
+                            data=res_data,
+                        )
+                        return BatchOutcome(
+                            results=results,
+                            control="ask_user",
+                            control_payload={"question": clean_q, "options": clean_opts},
+                            had_sandbox_error=had_sandbox_error,
+                            had_denial=had_denial,
+                        )
+
+                    if tool == "finish":
+                        summary = args.get("summary")
+                        if not isinstance(summary, str) or not summary.strip():
+                            raise ValueError("'summary' must be a non-empty string.")
+                        clean_summary = strip_bom_and_invisible(summary).strip()
+                        res_data = {"summary": clean_summary}
+                        results.append(
+                            {"id": call_id, "tool": tool, "ok": True, "data": res_data}
+                        )
+                        self._log_history_call(
+                            turn=turn_num,
+                            call_id=call_id,
+                            tool=tool,
+                            args=args,
+                            permission_decision="allow",
+                            ok=True,
+                            data=res_data,
+                        )
+                        return BatchOutcome(
+                            results=results,
+                            control="finish",
+                            control_payload={"summary": clean_summary},
+                            had_sandbox_error=had_sandbox_error,
+                            had_denial=had_denial,
+                        )
+
+                    if check_permissions:
+                        assert gate is not None
+                        policy = gate.policy_for(tool)
+                        if policy == "deny":
+                            decision = gate.check_and_prompt(tool, args)
+                            perm_decision = "deny_policy"
                             had_denial = True
-                            err_msg = (
-                                f"Denied by user: {decision.reason}"
-                                if decision.reason
-                                else "Denied by user."
-                            )
+                            res_data = {
+                                "denied_by_policy": True,
+                                "mode": gate.preset,
+                                "reason": decision.reason,
+                            }
                             results.append(
                                 {
                                     "id": call_id,
                                     "tool": tool,
                                     "ok": False,
-                                    "denied_by_user": True,
-                                    "error": err_msg,
-                                    "data": {
-                                        "denied_by_user": True,
-                                        "reason": decision.reason,
-                                    },
+                                    "denied_by_policy": True,
+                                    "error": decision.reason,
+                                    "data": res_data,
                                 }
                             )
+                            self._log_history_call(
+                                turn=turn_num,
+                                call_id=call_id,
+                                tool=tool,
+                                args=args,
+                                permission_decision=perm_decision,
+                                ok=False,
+                                data=res_data,
+                                error=decision.reason,
+                            )
                             continue
+                        if policy == "ask":
+                            preview, imm_err = self._build_permission_preview(tool, args)
+                            if imm_err is not None:
+                                err_msg = str(imm_err.get("error", "failed"))
+                                error_parts.append(f"{tool}:{err_msg[:160]}")
+                                results.append(
+                                    {
+                                        "id": call_id,
+                                        "tool": tool,
+                                        "ok": False,
+                                        "data": imm_err,
+                                        "error": err_msg,
+                                    }
+                                )
+                                self._log_history_call(
+                                    turn=turn_num,
+                                    call_id=call_id,
+                                    tool=tool,
+                                    args=args,
+                                    permission_decision="allow",
+                                    ok=False,
+                                    data=imm_err,
+                                    error=err_msg,
+                                )
+                                continue
+                            decision = gate.check_and_prompt(tool, args, preview=preview)
+                            if decision.decision == "abort":
+                                perm_decision = "abort"
+                                reason = decision.reason or "Aborted by user at permission prompt."
+                                results.append(
+                                    {
+                                        "id": call_id,
+                                        "tool": tool,
+                                        "ok": False,
+                                        "denied_by_user": True,
+                                        "aborted_by_user": True,
+                                        "error": reason,
+                                    }
+                                )
+                                self._log_history_call(
+                                    turn=turn_num,
+                                    call_id=call_id,
+                                    tool=tool,
+                                    args=args,
+                                    permission_decision=perm_decision,
+                                    ok=False,
+                                    data={"reason": reason},
+                                    error=reason,
+                                )
+                                return BatchOutcome(
+                                    results=results,
+                                    control="abort",
+                                    control_payload={"reason": reason},
+                                    had_sandbox_error=had_sandbox_error,
+                                    had_denial=True,
+                                )
+                            if decision.decision == "deny_user":
+                                perm_decision = "deny_user"
+                                had_denial = True
+                                err_msg = (
+                                    f"Denied by user: {decision.reason}"
+                                    if decision.reason
+                                    else "Denied by user."
+                                )
+                                res_data = {
+                                    "denied_by_user": True,
+                                    "reason": decision.reason,
+                                }
+                                results.append(
+                                    {
+                                        "id": call_id,
+                                        "tool": tool,
+                                        "ok": False,
+                                        "denied_by_user": True,
+                                        "error": err_msg,
+                                        "data": res_data,
+                                    }
+                                )
+                                self._log_history_call(
+                                    turn=turn_num,
+                                    call_id=call_id,
+                                    tool=tool,
+                                    args=args,
+                                    permission_decision=perm_decision,
+                                    ok=False,
+                                    data=res_data,
+                                    error=err_msg,
+                                )
+                                continue
 
-                handler = getattr(self, f"_tool_{tool}")
-                data, ok = handler(args)
-                result_item: dict[str, Any] = {
-                    "id": call_id,
-                    "tool": tool,
-                    "ok": ok,
-                    "data": data,
-                }
-                if not ok:
-                    if tool == "run_command":
-                        stderr_tail = str(data.get("stderr", ""))[-200:]
-                        error_parts.append(f"cmd:{args.get('cmd')}:{data.get('exit_code')}:{stderr_tail}")
-                    else:
-                        err_msg = str(data.get("error", "failed"))
-                        result_item["error"] = err_msg
-                        error_parts.append(f"{tool}:{err_msg[:160]}")
-                results.append(result_item)
+                    handler = getattr(self, f"_tool_{tool}")
+                    data, ok = handler(args)
+                    changed_path: str | None = None
+                    change_kind: str | None = None
+                    if self._last_change is not None:
+                        changed_path, change_kind = self._last_change
+                    result_item: dict[str, Any] = {
+                        "id": call_id,
+                        "tool": tool,
+                        "ok": ok,
+                        "data": data,
+                    }
+                    err_msg_opt: str | None = None
+                    if not ok:
+                        if tool == "run_command":
+                            stderr_tail = str(data.get("stderr", ""))[-200:]
+                            err_msg_opt = f"exit_code={data.get('exit_code')}"
+                            error_parts.append(f"cmd:{args.get('cmd')}:{data.get('exit_code')}:{stderr_tail}")
+                        else:
+                            err_msg_opt = str(data.get("error", "failed"))
+                            result_item["error"] = err_msg_opt
+                            error_parts.append(f"{tool}:{err_msg_opt[:160]}")
+                    results.append(result_item)
+                    self._log_history_call(
+                        turn=turn_num,
+                        call_id=call_id,
+                        tool=tool,
+                        args=args,
+                        permission_decision=perm_decision,
+                        ok=ok,
+                        changed_path=changed_path,
+                        change_kind=change_kind,
+                        data=data,
+                        error=err_msg_opt,
+                    )
 
-            except SandboxError as exc:
-                had_sandbox_error = True
-                err_msg = str(exc)
-                error_parts.append(f"sandbox:{err_msg[:120]}")
-                results.append({"id": call_id, "tool": tool, "ok": False, "error": err_msg})
+                except BackupError as exc:
+                    err_msg = f"BackupError: {exc}"
+                    error_parts.append(f"backup:{str(exc)[:160]}")
+                    results.append(
+                        {
+                            "id": call_id,
+                            "tool": tool,
+                            "ok": False,
+                            "backup_failed": True,
+                            "error": err_msg,
+                        }
+                    )
+                    self._log_history_call(
+                        turn=turn_num,
+                        call_id=call_id,
+                        tool=tool,
+                        args=args,
+                        permission_decision=perm_decision,
+                        ok=False,
+                        data={"backup_failed": True, "reason": err_msg},
+                        error=err_msg,
+                    )
 
-            except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
-                error_parts.append(f"{tool}:{err_msg[:160]}")
-                results.append({"id": call_id, "tool": tool, "ok": False, "error": err_msg})
+                except SandboxError as exc:
+                    had_sandbox_error = True
+                    err_msg = str(exc)
+                    error_parts.append(f"sandbox:{err_msg[:120]}")
+                    results.append({"id": call_id, "tool": tool, "ok": False, "error": err_msg})
+                    self._log_history_call(
+                        turn=turn_num,
+                        call_id=call_id,
+                        tool=tool,
+                        args=args,
+                        permission_decision=perm_decision,
+                        ok=False,
+                        error=err_msg,
+                    )
+
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    error_parts.append(f"{tool}:{err_msg[:160]}")
+                    results.append({"id": call_id, "tool": tool, "ok": False, "error": err_msg})
+                    self._log_history_call(
+                        turn=turn_num,
+                        call_id=call_id,
+                        tool=tool,
+                        args=args,
+                        permission_decision=perm_decision,
+                        ok=False,
+                        error=err_msg,
+                    )
+        finally:
+            self._current_turn = 0
+            self._last_change = None
 
         sig = "|".join(error_parts) if error_parts else None
         return BatchOutcome(
@@ -528,13 +700,40 @@ class ToolDispatcher:
         if target.exists() and target.is_dir():
             return {"error": f"Path is a directory: {rel_path}"}, False
 
+        existed_before = target.exists()
+        rel_posix = self.sandbox.relative_posix(target)
+        active_mode = self.permission_gate.preset if self.permission_gate is not None else "auto"
+        backup_rel: str | None = None
+        if self.run_history is not None and existed_before:
+            backup_rel = self.run_history.backup_before_edit(
+                target,
+                rel_posix,
+                turn=self._current_turn,
+                workspace_root=self.sandbox.root,
+                mode=active_mode,
+            )
+
         clean = strip_bom_and_invisible(content)
         atomic_write_text(target, clean)
-        return {
-            "path": self.sandbox.relative_posix(target),
+        change_kind = "modified" if existed_before else "created"
+        if self.run_history is not None:
+            change_kind = self.run_history.record_file_written(
+                target,
+                rel_posix,
+                turn=self._current_turn,
+                existed_before=existed_before,
+                workspace_root=self.sandbox.root,
+                mode=active_mode,
+            )
+        self._last_change = (rel_posix, change_kind)
+        res_data: dict[str, Any] = {
+            "path": rel_posix,
             "bytes_written": len(clean.encode("utf-8")),
             "lines": len(clean.split("\n")),
-        }, True
+        }
+        if backup_rel is not None:
+            res_data["backup_rel"] = backup_rel
+        return res_data, True
 
     def _tool_replace_in_file(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         rel_path = args.get("path")
@@ -565,14 +764,40 @@ class ToolDispatcher:
                 "error": f"Search snippet matched {matches} times (must match exactly once). Add more context."
             }, False
 
+        rel_posix = self.sandbox.relative_posix(target)
+        active_mode = self.permission_gate.preset if self.permission_gate is not None else "auto"
+        backup_rel: str | None = None
+        if self.run_history is not None:
+            backup_rel = self.run_history.backup_before_edit(
+                target,
+                rel_posix,
+                turn=self._current_turn,
+                workspace_root=self.sandbox.root,
+                mode=active_mode,
+            )
+
         updated = original.replace(search_clean, replace_clean, 1)
         atomic_write_text(target, updated)
-        return {
-            "path": self.sandbox.relative_posix(target),
+        change_kind = "modified"
+        if self.run_history is not None:
+            change_kind = self.run_history.record_file_written(
+                target,
+                rel_posix,
+                turn=self._current_turn,
+                existed_before=True,
+                workspace_root=self.sandbox.root,
+                mode=active_mode,
+            )
+        self._last_change = (rel_posix, change_kind)
+        res_data: dict[str, Any] = {
+            "path": rel_posix,
             "replaced": 1,
             "lines_before": len(original.split("\n")),
             "lines_after": len(updated.split("\n")),
-        }, True
+        }
+        if backup_rel is not None:
+            res_data["backup_rel"] = backup_rel
+        return res_data, True
 
     def _tool_run_command(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         cmd = args.get("cmd")

@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from core.history import DEFAULT_MAX_RUNS_KEPT, RunHistory, format_run_summary
 from core.permissions import PermissionGate
 from core.sandbox import WorkspaceSandbox
 from core.sanitizer import (
@@ -107,10 +108,13 @@ class AgentStateMachine:
         workspace_override: Path | str | None = None,
         mode_override: str | None = None,
         permission_gate: PermissionGate | None = None,
+        run_history: RunHistory | None = None,
     ) -> None:
         self.settings = settings
         paths = settings["paths"]
         self.limits = settings["limits"]
+        raw_hist = settings.get("history")
+        self.history_cfg = raw_hist if isinstance(raw_hist, dict) else {}
         self.orch = settings["orchestrator"]
         self.ahk_cfg = settings["ahk"]
 
@@ -154,9 +158,19 @@ class AgentStateMachine:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
 
+        max_runs_kept = int(self.history_cfg.get("max_runs_kept", DEFAULT_MAX_RUNS_KEPT))
+        if run_history is not None:
+            self.run_history = run_history
+        else:
+            self.run_history = RunHistory(self.state_dir, max_runs_kept=max_runs_kept)
+        self._run_status = "completed"
+
         self.sandbox = WorkspaceSandbox(workspace_root)
         self.dispatcher = ToolDispatcher(
-            self.sandbox, self.limits, permission_gate=self.permission_gate
+            self.sandbox,
+            self.limits,
+            permission_gate=self.permission_gate,
+            run_history=self.run_history,
         )
 
         self.poll_sec = max(0.05, float(self.orch.get("poll_interval_ms", 250)) / 1000.0)
@@ -273,6 +287,7 @@ class AgentStateMachine:
         event_name = evt.get("event")
         if event_name == "quit":
             self.log("INFO", "Quit hotkey received from AHK.")
+            self._run_status = "quit_hotkey"
             return State.EXIT
         if event_name == "restart":
             self.log("INFO", "Restart hotkey received from AHK. Resetting error counters -> enter.")
@@ -411,6 +426,22 @@ class AgentStateMachine:
             else ""
         )
         self.log("INFO", f"Permission mode: {self.permission_gate.preset}{overrides_note}")
+        task_preview = ""
+        if self.task_path.exists():
+            try:
+                task_preview = safe_read_text(self.task_path).strip()
+            except OSError:
+                task_preview = ""
+        try:
+            self.run_history.start_run(
+                workspace_root=self.sandbox.root,
+                mode=self.permission_gate.preset,
+                overrides=self.permission_gate.overrides,
+                task_preview=task_preview,
+            )
+            self.log("INFO", f"Run ID: {self.run_history.run_id}")
+        except OSError as exc:
+            self.log("WARN", f"Could not initialize run history: {exc}")
         self.log("INFO", f"first_run={self.session['first_run']} | trigger hotkey in bridge.ahk")
 
         while True:
@@ -532,6 +563,9 @@ class AgentStateMachine:
             calls, thought = validate_response_payload(parsed, max_calls)
         except ValueError as exc:
             err_msg = str(exc)
+            self.run_history.record_error_event(
+                int(self.session.get("turn", 0)), "protocol_error", err_msg
+            )
             count = self._record_error("protocol_error", force_increment=True)
             self.log("WARN", f"Protocol/JSON error ({count}/{max_consec}): {err_msg}")
             if count >= max_consec:
@@ -565,10 +599,22 @@ class AgentStateMachine:
             self.log("INFO", f"Model thought: {thought}")
         self.log("INFO", f"Executing {len(calls)} tool call(s)...")
 
-        outcome = self.dispatcher.execute_batch(calls)
+        try:
+            self.run_history.ensure_started(
+                workspace_root=self.sandbox.root,
+                mode=self.permission_gate.preset,
+                overrides=self.permission_gate.overrides,
+            )
+        except OSError as exc:
+            self.log("WARN", f"Could not start run history ledger: {exc}")
+        current_turn = int(self.session.get("turn", 0))
+        outcome = self.dispatcher.execute_batch(calls, turn=current_turn)
 
         for r in outcome.results:
-            if r.get("aborted_by_user"):
+            if r.get("backup_failed"):
+                status_note = " (backup_failed)"
+                self.log("ERROR", f"Backup failed for [{r['id']}] {r['tool']}: {r.get('error', '')}")
+            elif r.get("aborted_by_user"):
                 status_note = " (aborted_by_user)"
             elif r.get("denied_by_user"):
                 status_note = " (denied_by_user)"
@@ -585,6 +631,7 @@ class AgentStateMachine:
                 else "Aborted by user at permission prompt."
             )
             self.log("INFO", f"Run aborted cleanly: {reason}")
+            self._run_status = "aborted"
             self._finish_summary = reason
             atomic_write_text(self.outgoing_path, "")
             self._reset_errors()
@@ -739,6 +786,25 @@ class AgentStateMachine:
 
     def _do_exit(self) -> None:
         summary = getattr(self, "_finish_summary", "Exited cleanly.")
+        run_status = getattr(self, "_run_status", "completed")
+        turns_used = max(
+            int(self.session.get("turn", 0)),
+            int(self.run_history.stats.get("turns_used", 0)),
+        )
+        run_summary = self.run_history.end_run(
+            status=run_status,
+            turns_used=turns_used,
+            mode=self.permission_gate.preset,
+            finish_summary=summary,
+        )
+        summary_block = format_run_summary(run_summary)
+        print(summary_block, flush=True)
+        try:
+            with self.log_file.open("a", encoding="utf-8", newline="\n") as f:
+                f.write(summary_block + "\n")
+        except OSError:
+            pass
+
         cmd = "quit_ahk" if self.ahk_cfg.get("quit_ahk_on_finish", False) else "notify"
         self._write_status(command=cmd, message=f"EXIT: {summary}", bump_id=True)
         self.log("INFO", f"Done. {summary}")

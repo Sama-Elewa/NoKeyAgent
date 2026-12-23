@@ -25,6 +25,7 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   `-- settings.json            # Portable paths, limits, timeouts, orchestrator & AHK settings
 |-- core/
 |   |-- __init__.py
+|   |-- history.py               # Pre-edit backups, created-file manifest, JSONL ledger & undo
 |   |-- main.py                  # Orchestrator entry point
 |   |-- permissions.py           # Permission presets, overrides & inline console approvals
 |   |-- sandbox.py               # WorkspaceSandbox path enforcement
@@ -42,6 +43,8 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   `-- agent.log                # Timestamped orchestrator log (runtime)
 |-- state/
 |   |-- ahk_calibration.json     # Locked window hwnd, coordinates, idle pixel (runtime)
+|   |-- backups/                 # Per-run pre-edit snapshots & manifest.json (gitignored)
+|   |-- history/                 # Per-run JSONL tool ledger logs (gitignored)
 |   `-- session.json             # Turn, first_run, error counters, context (runtime)
 |-- workspace/                   # Sandboxed root directory accessible to the AI
 |-- launch_agent.bat             # Auto-detects AHK v2 & Python and starts both (--fresh option)
@@ -232,6 +235,28 @@ All paths default to relative values resolved against the repository root (`"."`
 - **`read_only`:** Auto-allows `list_dir` and `read_file`; denies `write_file`, `replace_in_file`, and `run_command` without crashing or tripping the error circuit breaker.
 - **Per-tool `overrides`:** Optional map of tool name (`list_dir`, `read_file`, `write_file`, `replace_in_file`, `run_command`) to `"allow"`, `"ask"`, or `"deny"`.
 - **Approval prompt keys:** `[y]` approve once, `[a]` allow this tool for the current session, `[n]` deny (optional one-line reason sent back to the model), `[v]` view full preview/diff, `[q]` abort cleanly to `exit`. User and policy denials do **not** count toward `max_consecutive_errors`.
+
+### Automatic Backups, Undo & Run History (`history`)
+
+Before `write_file` overwrites an existing file or `replace_in_file` edits a file, NoKeyAgent saves a pre-edit snapshot under `state\backups\<run_id>\turn_<N>\` and logs bounded tool activity to `state\history\<run_id>.jsonl` (both excluded from git and kept outside the target workspace). Backup failures refuse the edit rather than silently continuing.
+
+```json
+"history": {
+  "max_runs_kept": 20
+}
+```
+
+CLI commands:
+
+```bat
+python core\main.py --list-runs
+python core\main.py --undo-run <run_id> --dry-run
+python core\main.py --undo-run <run_id>
+python core\main.py --undo-last --dry-run
+python core\main.py --undo-last
+```
+
+Newly created files are tracked in `manifest.json` and deleted during undo only if unmodified after creation (pass `--force` to delete anyway).
 
 Other top-level sections:
 

@@ -27,6 +27,9 @@
     "preset": "auto",
     "overrides": {}
   },
+  "history": {
+    "max_runs_kept": 20
+  },
   "orchestrator": {
     "poll_interval_ms": 250,
     "capture_timeout_sec": 240,
