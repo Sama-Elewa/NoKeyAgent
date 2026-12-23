@@ -23,7 +23,17 @@ if not defined PY_EXE for %%I in (python.exe) do if not "%%~$PATH:I"=="" set "PY
 if not defined PY_EXE if exist "C:\msys64\mingw64\bin\python.exe" set "PY_EXE=C:\msys64\mingw64\bin\python.exe"
 
 if not defined AHK_EXE (
-    echo [ERROR] AutoHotkey v2 executable not found. Add AutoHotkey64.exe to PATH or set AHK_EXE in local_paths.bat.
+    echo [ERROR] AutoHotkey v2 executable not found.
+    echo.
+    echo Fix 1 ^(recommended^): Add the FOLDER containing AutoHotkey64.exe to PATH
+    echo       ^(NOT the .exe file itself^), e.g. C:\Program Files\AutoHotkey\v2
+    echo       Then open a new cmd window and verify with: where AutoHotkey64.exe
+    echo.
+    echo Fix 2: Create local_paths.bat next to launch_agent.bat containing:
+    echo       set "AHK_EXE=C:\Full\Path\To\AutoHotkey64.exe"
+    echo.
+    echo To find it: dir /s /b C:\AutoHotkey64.exe
+    echo       ^(replace C:\ with another drive letter if installed elsewhere^)
     pause
     exit /b 1
 )
@@ -41,7 +51,18 @@ if not exist "%AHK_SCRIPT%" (
 )
 
 if not defined PY_EXE (
-    echo [ERROR] Python executable not found. Add python.exe to PATH or set PY_EXE in local_paths.bat.
+    echo [ERROR] Python executable not found.
+    echo.
+    echo Fix 1 ^(recommended^): Add the FOLDER containing python.exe to PATH
+    echo       ^(NOT the .exe file itself^), e.g. C:\Python312
+    echo       Then open a new cmd window and verify with: where python.exe
+    echo.
+    echo Fix 2: Create local_paths.bat next to launch_agent.bat containing:
+    echo       set "PY_EXE=C:\Full\Path\To\python.exe"
+    echo.
+    echo To find it: dir /s /b C:\python.exe
+    echo       ^(replace C:\ with another drive letter if installed elsewhere^)
+    echo       Ignore Microsoft Store stubs under WindowsApps\python.exe
     pause
     exit /b 1
 )

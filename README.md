@@ -68,6 +68,10 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
    set "AHK_EXE=D:\Tools\AutoHotkey\v2\AutoHotkey64.exe"
    set "PY_EXE=D:\Tools\Python\python.exe"
    ```
+   - **Finding `AutoHotkey64.exe` / `python.exe`:**
+     - **Start menu:** Search `AutoHotkey`, right-click it -> **Open file location** (if it opens a shortcut folder, right-click the shortcut -> **Open file location** again), then open the `v2` folder to find `AutoHotkey64.exe`.
+     - **Command line:** Run `dir /s /b C:\AutoHotkey64.exe` or `dir /s /b C:\python.exe` (swap `C:\` for another drive letter if installed elsewhere; ignore `WindowsApps\python.exe` stubs).
+     - **`PATH` vs `local_paths.bat`:** Add only the **folder** (e.g., `C:\Program Files\AutoHotkey\v2`) to Windows `PATH` (no trailing `.exe` and no quotes), then open a new `cmd` window and confirm with `where AutoHotkey64.exe`. Use the **full `.exe` path** only inside `local_paths.bat`.
 4. **Keep the target chat as the active tab** in its browser window. AutoHotkey switches *windows* (via `hwnd`/title), not background tabs inside a window.
 5. **Write your initial prompt** in `ipc\task.txt`.
 6. **Verify `ipc\prompt_init.txt`** instructs the model to respond with **only one valid JSON object wrapped inside a triple-backtick `json` code fence** (this prevents web UI copy rendering from mangling backslashes, underscores, or `$`).
