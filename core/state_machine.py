@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import datetime
 from enum import Enum
@@ -28,12 +29,82 @@ class State(str, Enum):
     EXIT = "exit"
 
 
+PROTECTED_REPO_DIRS = ("core", "ahk", "config", "state", "ipc", ".git")
+
+
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if resolved path a is equal to, inside, or contains resolved path b."""
+    na = os.path.normcase(str(a))
+    nb = os.path.normcase(str(b))
+    try:
+        common = os.path.commonpath([na, nb])
+    except ValueError:
+        return False
+    return common == na or common == nb
+
+
+def validate_workspace_path(
+    workspace_path: Path | str,
+    repo_root: Path,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    """Validate an explicit --workspace target against existence and repo self-protection rules."""
+    if not isinstance(workspace_path, (Path, str)):
+        raise ValueError("Workspace path must be a string or Path.")
+    raw_str = str(workspace_path).strip()
+    if not raw_str:
+        raise ValueError("Workspace path cannot be empty.")
+    if "\x00" in raw_str:
+        raise ValueError("Workspace path contains a null byte.")
+
+    resolved_repo = repo_root.resolve(strict=False)
+    resolved_ws = Path(raw_str).expanduser().resolve(strict=False)
+
+    if must_exist:
+        if not resolved_ws.exists():
+            raise ValueError(f"Workspace path does not exist: {resolved_ws}")
+        if not resolved_ws.is_dir():
+            raise ValueError(f"Workspace path is not a directory: {resolved_ws}")
+
+    ws_norm = os.path.normcase(str(resolved_ws))
+    repo_norm = os.path.normcase(str(resolved_repo))
+    if ws_norm == repo_norm:
+        raise ValueError(
+            f"Refusing to use NoKeyAgent repository root as workspace: {resolved_ws}"
+        )
+
+    try:
+        if os.path.commonpath([ws_norm, repo_norm]) == ws_norm:
+            raise ValueError(
+                f"Refusing to use workspace '{resolved_ws}' because it contains the NoKeyAgent "
+                f"repository root ({resolved_repo}) and overlaps protected directories."
+            )
+    except ValueError as exc:
+        if "Refusing to use workspace" in str(exc):
+            raise
+
+    for dirname in PROTECTED_REPO_DIRS:
+        protected = (resolved_repo / dirname).resolve(strict=False)
+        if _paths_overlap(resolved_ws, protected):
+            raise ValueError(
+                f"Refusing to use workspace '{resolved_ws}' because it overlaps protected "
+                f"NoKeyAgent directory '{dirname}/' ({protected})."
+            )
+
+    return resolved_ws
+
+
 class AgentStateMachine:
-    def __init__(self, settings: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        settings: dict[str, Any],
+        workspace_override: Path | str | None = None,
+    ) -> None:
         self.settings = settings
         paths = settings["paths"]
         self.limits = settings["limits"]
@@ -48,6 +119,14 @@ class AgentStateMachine:
             p = Path(value)
             return p if p.is_absolute() else (base_dir / p).resolve()
 
+        if workspace_override is not None:
+            workspace_root = validate_workspace_path(
+                workspace_override, repo_root, must_exist=True
+            )
+        else:
+            workspace_root = resolve_path(paths["workspace_root"])
+
+        self.repo_root = repo_root
         self.base_dir = base_dir
         self.ipc_dir = resolve_path(paths["ipc_dir"])
         self.state_dir = resolve_path(paths["state_dir"])
@@ -65,7 +144,7 @@ class AgentStateMachine:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
 
-        self.sandbox = WorkspaceSandbox(resolve_path(paths["workspace_root"]))
+        self.sandbox = WorkspaceSandbox(workspace_root)
         self.dispatcher = ToolDispatcher(self.sandbox, self.limits)
 
         self.poll_sec = max(0.05, float(self.orch.get("poll_interval_ms", 250)) / 1000.0)

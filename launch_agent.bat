@@ -1,15 +1,54 @@
 @echo off
 setlocal EnableExtensions
 
-set "FRESH=0"
-if /i "%~1"=="--fresh" set "FRESH=1"
-
 set "AGENT_DIR=%~dp0"
 if "%AGENT_DIR:~-1%"=="\" set "AGENT_DIR=%AGENT_DIR:~0,-1%"
 set "AHK_SCRIPT=%AGENT_DIR%\ahk\bridge.ahk"
 set "PY_SCRIPT=%AGENT_DIR%\core\main.py"
 set "SESSION_FILE=%AGENT_DIR%\state\session.json"
 
+set "FRESH=0"
+set "WORKSPACE_DIR="
+
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="--fresh" (
+    set "FRESH=1"
+    shift
+    goto parse_args
+)
+if /i "%~1"=="--workspace" (
+    if "%~2"=="" goto err_missing_ws
+    for %%W in ("%~2") do set "WORKSPACE_DIR=%%~fW"
+    shift
+    shift
+    goto parse_args
+)
+echo [ERROR] Unknown argument: "%~1"
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"]
+pause
+exit /b 1
+
+:err_missing_ws
+echo [ERROR] Missing path after --workspace.
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"]
+pause
+exit /b 1
+
+:args_done
+if not defined WORKSPACE_DIR goto workspace_ready
+if not exist "%WORKSPACE_DIR%\" goto workspace_missing
+if not "%WORKSPACE_DIR:~-1%"=="\" goto workspace_ready
+if "%WORKSPACE_DIR:~-2%"==":\" set "WORKSPACE_DIR=%WORKSPACE_DIR%."
+if not "%WORKSPACE_DIR:~-1%"=="." set "WORKSPACE_DIR=%WORKSPACE_DIR:~0,-1%"
+goto workspace_ready
+
+:workspace_missing
+echo [ERROR] Workspace folder does not exist: "%WORKSPACE_DIR%"
+pause
+exit /b 1
+
+:workspace_ready
 set "AHK_EXE="
 set "PY_EXE="
 if exist "%AGENT_DIR%\local_paths.bat" call "%AGENT_DIR%\local_paths.bat"
@@ -99,7 +138,12 @@ start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
 
 timeout /t 2 /nobreak >nul
 
+if defined WORKSPACE_DIR goto start_py_workspace
 echo [INFO] Starting Python orchestrator...
 start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%""
+exit /b 0
 
+:start_py_workspace
+echo [INFO] Starting Python orchestrator with workspace: "%WORKSPACE_DIR%"
+start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --workspace "%WORKSPACE_DIR%""
 exit /b 0
