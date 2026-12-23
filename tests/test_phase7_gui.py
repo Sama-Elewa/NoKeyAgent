@@ -428,6 +428,27 @@ class TestGuiControllerHeadless(unittest.TestCase):
             self.assertEqual(info_ok["stop_btn_idle_color"], "0x112233")
             self.assertTrue(ctrl.clear_calibration())
             self.assertFalse(ctrl.clear_calibration())
+            # Without calibration, send_trigger_event returns False
+            self.assertFalse(ctrl.send_trigger_event())
+            # With calibration, send_trigger_event writes ahk_event.json trigger payload
+            cal_path.write_text(
+                json.dumps({
+                    "chat_hwnd": 5678,
+                    "chat_window_title_hint": "Gemini Chat",
+                    "chat_input_x": 100,
+                    "chat_input_y": 200,
+                    "stop_btn_x": 300,
+                    "stop_btn_y": 400,
+                    "stop_btn_idle_color": "0x112233",
+                }),
+                encoding="utf-8",
+            )
+            ev_path = ctrl.paths["ipc_dir"] / "ahk_event.json"
+            self.assertTrue(ctrl.send_trigger_event(event_path=ev_path))
+            payload = json.loads(ev_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["event"], "trigger")
+            self.assertEqual(payload["hwnd"], 5678)
+            self.assertEqual(payload["process"], "gui")
 
     def test_cli_parser_supports_gui_and_rejects_conflicts(self) -> None:
         parser = cli_main.build_arg_parser()

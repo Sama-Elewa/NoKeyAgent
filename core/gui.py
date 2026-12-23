@@ -513,6 +513,26 @@ class GuiController:
 
     # ---------- Worker lifecycle ----------
 
+    def send_trigger_event(self, *, event_path: Path | None = None) -> bool:
+        """Write an ahk_event.json trigger payload using saved calibration metadata (equivalent to Ctrl+Alt+S)."""
+        info = self.read_calibration_info()
+        if not info.get("calibrated"):
+            return False
+        target = event_path or (self.paths["ipc_dir"] / "ahk_event.json")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "event": "trigger",
+            "hwnd": int(info.get("chat_hwnd", 0) or 0),
+            "title": str(info.get("chat_window_title_hint", "") or ""),
+            "process": "gui",
+            "keyword_match": "",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        import json
+
+        atomic_write_text(target, json.dumps(payload, indent=2) + "\n")
+        return True
+
     def start_run(
         self,
         task_text: str,
@@ -523,6 +543,7 @@ class GuiController:
         skill_name: str | None = None,
         fresh: bool = False,
         use_memory: bool | None = None,
+        auto_trigger: bool = True,
     ) -> Any:
         """Write ipc/task.txt, construct AgentStateMachine, and run on a background thread."""
         if self.running:
@@ -579,6 +600,17 @@ class GuiController:
                 )
             finally:
                 self.event_queue.put({"type": "worker_exit", "error": error_msg})
+
+        if auto_trigger:
+            ev_path = getattr(machine, "ahk_event_path", None)
+            if self.send_trigger_event(event_path=ev_path):
+                self.event_queue.put(
+                    {
+                        "type": "log",
+                        "level": "INFO",
+                        "message": "Auto-sent trigger event on Start (equivalent to Ctrl+Alt+S).",
+                    }
+                )
 
         thread = threading.Thread(target=_worker, name="NoKeyAgentWorker", daemon=True)
         with self._worker_lock:
