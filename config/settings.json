@@ -1,10 +1,10 @@
 {
   "paths": {
-    "base_dir": "G:\\Agent",
-    "workspace_root": "G:\\Agent\\workspace",
-    "ipc_dir": "G:\\Agent\\ipc",
-    "state_dir": "G:\\Agent\\state",
-    "log_file": "G:\\Agent\\logs\\agent.log"
+    "base_dir": ".",
+    "workspace_root": "workspace",
+    "ipc_dir": "ipc",
+    "state_dir": "state",
+    "log_file": "logs/agent.log"
   },
   "limits": {
     "max_turns": 25,
@@ -49,7 +49,7 @@
     "scroll_settle_ms": 1000,
     "copy_btn_x": 0,
     "copy_btn_y": 0,
-	"copy_mode": "keyboard",
+    "copy_mode": "keyboard",
     "copy_anchor": "chat_input",
     "copy_focus_key": "Tab",
     "copy_focus_steps": 3,
