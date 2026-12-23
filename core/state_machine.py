@@ -1486,7 +1486,7 @@ class AgentStateMachine:
         except OSError:
             pass
 
-        cmd = "quit_ahk" if self.ahk_cfg.get("quit_ahk_on_finish", False) else "notify"
+        cmd = "quit_ahk" if self.ahk_cfg.get("quit_ahk_on_finish", True) else "notify"
         self._write_status(command=cmd, message=f"EXIT: {summary}", bump_id=True)
         self.log("INFO", f"Done. {summary}")
         try:

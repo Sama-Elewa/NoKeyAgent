@@ -66,6 +66,6 @@
     "clip_wait_sec": 3.0,
     "paste_settle_ms": 150,
     "click_settle_ms": 120,
-    "quit_ahk_on_finish": false
+    "quit_ahk_on_finish": true
   }
 }
