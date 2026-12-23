@@ -1,0 +1,12 @@
+state/session.json
+state/ahk_calibration.json
+logs/*.log
+ipc/outgoing.txt
+ipc/incoming.json
+ipc/status.json
+ipc/ahk_event.json
+workspace/*
+local_paths.bat
+__pycache__/
+*.pyc
+*.tmp
