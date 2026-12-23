@@ -308,6 +308,9 @@ class TestHistoryBackupsAndUndo(unittest.TestCase):
         self.assertIn("Errors:         1", out_text)
         self.assertIn(f"--undo-run {sm.run_history.run_id}", out_text)
 
+        # _do_exit() removes state/session.json automatically
+        self.assertFalse(sm.session_path.exists())
+
         # find_last_modifying_run picks this run
         self.assertEqual(find_last_modifying_run(sm.state_dir), sm.run_history.run_id)
 

@@ -1489,7 +1489,11 @@ class AgentStateMachine:
         cmd = "quit_ahk" if self.ahk_cfg.get("quit_ahk_on_finish", False) else "notify"
         self._write_status(command=cmd, message=f"EXIT: {summary}", bump_id=True)
         self.log("INFO", f"Done. {summary}")
-        self.log("INFO", "Note: Delete state\\session.json (or set first_run=true) when starting a brand-new chat.")
+        try:
+            self.session_path.unlink(missing_ok=True)
+            self.log("INFO", "Cleared state\\session.json on exit.")
+        except OSError as exc:
+            self.log("WARN", f"Could not delete state\\session.json: {exc}")
         if self._on_finish is not None:
             try:
                 self._on_finish(dict(run_summary))
