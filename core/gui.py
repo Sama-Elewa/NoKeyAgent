@@ -306,7 +306,9 @@ class GuiController:
 
         if isinstance(status, dict):
             health = str(status.get("health", "") or "").strip().lower()
-            if health in HEALTH_BADGE_STYLES:
+            state_val = str(status.get("state", "") or "").strip().lower()
+            is_stale_exit_busy = (state_val == "exit" and health == "busy" and not self.running)
+            if health in HEALTH_BADGE_STYLES and not is_stale_exit_busy:
                 return {
                     "health": health,
                     "detail": str(status.get("health_detail", "") or status.get("message", "") or ""),
@@ -360,6 +362,67 @@ class GuiController:
             "turn": "0",
             "source": "local",
         }
+
+    def read_calibration_info(self) -> dict[str, Any]:
+        """Read ahk_calibration.json merged with effective profile settings for display."""
+        cal_path = self.paths["calibration_path"]
+        cal_exists = cal_path.exists()
+        raw_cal: dict[str, Any] = {}
+        warnings: list[str] = []
+        if cal_exists:
+            try:
+                loaded = safe_read_json(cal_path, default=None)
+                if isinstance(loaded, dict):
+                    raw_cal = loaded
+                else:
+                    warnings.append("Calibration file is not a JSON object.")
+            except Exception as exc:
+                warnings.append(f"Could not read calibration file: {exc}")
+        try:
+            ahk_cfg, prof_warnings = load_effective_ahk_config(
+                self.settings,
+                self.repo_root,
+                calibration_path=cal_path,
+            )
+            warnings.extend(prof_warnings)
+        except Exception as exc:
+            ahk_cfg = {}
+            warnings.append(f"Profile error: {exc}")
+
+        chat_in_x = int(raw_cal.get("chat_input_x", 0) or 0)
+        chat_in_y = int(raw_cal.get("chat_input_y", 0) or 0)
+        stop_x = int(raw_cal.get("stop_btn_x", 0) or 0)
+        stop_y = int(raw_cal.get("stop_btn_y", 0) or 0)
+        copy_x = int(raw_cal.get("copy_btn_x", 0) or 0)
+        copy_y = int(raw_cal.get("copy_btn_y", 0) or 0)
+        hwnd = int(raw_cal.get("chat_hwnd", 0) or 0)
+        copy_mode = str(ahk_cfg.get("copy_mode", "keyboard") or "keyboard").strip().lower()
+        is_calibrated = cal_exists and not (chat_in_x == 0 and chat_in_y == 0) and not warnings
+        if copy_mode == "click" and copy_x == 0 and copy_y == 0:
+            is_calibrated = False
+        return {
+            "path": str(cal_path),
+            "exists": cal_exists,
+            "calibrated": is_calibrated,
+            "chat_hwnd": hwnd,
+            "chat_window_title_hint": str(raw_cal.get("chat_window_title_hint", "") or ""),
+            "chat_input": (chat_in_x, chat_in_y),
+            "stop_btn": (stop_x, stop_y),
+            "stop_btn_idle_color": str(raw_cal.get("stop_btn_idle_color", "") or ""),
+            "copy_btn": (copy_x, copy_y),
+            "copy_mode": copy_mode,
+            "warnings": warnings,
+        }
+
+    def clear_calibration(self) -> bool:
+        """Delete state/ahk_calibration.json so the user can recalibrate cleanly."""
+        if self.running:
+            raise RuntimeError("Cannot reset calibration while a run is active.")
+        cal_path = self.paths["calibration_path"]
+        if not cal_path.exists():
+            return False
+        cal_path.unlink()
+        return True
 
     # ---------- Orchestrator callbacks (called from worker thread) ----------
 
@@ -982,17 +1045,19 @@ class NoKeyAgentGUI:
         self.skill_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_skill_changed())
 
         ttk.Label(
-            controls_row,
+            setup,
             textvariable=self.health_detail_var,
             foreground="#444444",
-        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+            wraplength=920,
+            justify=tk.LEFT,
+        ).grid(row=2, column=0, columnspan=7, sticky="w", pady=(6, 0))
 
         ttk.Label(
             setup,
             textvariable=self.skill_info_var,
             foreground="#333333",
             font=("Segoe UI", 8),
-        ).grid(row=2, column=0, columnspan=7, sticky="w", pady=(6, 0))
+        ).grid(row=3, column=0, columnspan=7, sticky="w", pady=(4, 0))
 
         # --- Row 1: Task Box + Start / Stop / Fresh ---
         task_frame = ttk.LabelFrame(main, text="Task (written to ipc/task.txt on Start)", padding=8)
@@ -1197,6 +1262,9 @@ class NoKeyAgentGUI:
             side=tk.LEFT, padx=(0, 6)
         )
         ttk.Button(actions, text="Run Doctor", command=self._on_run_doctor).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(actions, text="Calibrate...", command=self._on_open_calibration).pack(
             side=tk.LEFT, padx=(0, 6)
         )
 
@@ -1827,6 +1895,114 @@ class NoKeyAgentGUI:
         bottom.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(bottom, text=status_label).pack(side=tk.LEFT)
         ttk.Button(bottom, text="Close", command=win.destroy).pack(side=tk.RIGHT)
+
+    def _on_open_calibration(self) -> None:
+        tk = self.tk
+        ttk = self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Calibration & Bridge Guide")
+        win.geometry("680x440")
+        win.minsize(560, 380)
+
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        frame.columnconfigure(0, weight=1)
+
+        status_var = tk.StringVar(value="")
+        details_var = tk.StringVar(value="")
+
+        status_frame = ttk.LabelFrame(frame, text="Current Calibration State", padding=8)
+        status_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        status_frame.columnconfigure(0, weight=1)
+
+        ttk.Label(status_frame, textvariable=status_var, font=("Segoe UI", 10, "bold")).grid(
+            row=0, column=0, sticky="w", pady=(0, 6)
+        )
+        ttk.Label(
+            status_frame,
+            textvariable=details_var,
+            font=("Consolas", 9),
+            justify=tk.LEFT,
+            wraplength=620,
+        ).grid(row=1, column=0, sticky="w")
+
+        guide_frame = ttk.LabelFrame(frame, text="How to Calibrate (AHK Bridge)", padding=8)
+        guide_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+        frame.rowconfigure(1, weight=1)
+        guide_text = (
+            "1. Make sure ahk\\bridge.ahk is running and your browser chat tab is open and visible.\n"
+            "2. Step 1 (Chat Input): Hover your mouse over the prompt input box and press Ctrl+Alt+C.\n"
+            "3. Step 2 (Stop/Send Pixel): Make sure the model is IDLE, hover over the Stop/Send icon/button,\n"
+            "   and press Ctrl+Alt+C again to save coordinates and idle pixel color.\n"
+            "4. After calibrating, click Refresh below to confirm the saved values.\n"
+            "5. To start a run: click Start in the GUI, focus the chat window, and press Ctrl+Alt+S.\n"
+            "   (Manual fallback: copy the JSON reply to clipboard and press Ctrl+Alt+M.)"
+        )
+        ttk.Label(guide_frame, text=guide_text, justify=tk.LEFT, wraplength=620).grid(
+            row=0, column=0, sticky="w"
+        )
+
+        def _refresh_view() -> None:
+            info = self.controller.read_calibration_info()
+            if info["calibrated"]:
+                status_var.set("Status: CALIBRATED")
+            elif info["warnings"]:
+                status_var.set("Status: NEEDS ATTENTION")
+            else:
+                status_var.set("Status: UNCALIBRATED")
+            title_hint = info["chat_window_title_hint"] or "(none)"
+            cx, cy = info["chat_input"]
+            sx, sy = info["stop_btn"]
+            px, py = info["copy_btn"]
+            stop_col = info["stop_btn_idle_color"] or "(none)"
+            lines = [
+                f"File: {info['path']} ({'present' if info['exists'] else 'missing'})",
+                f"Window: {title_hint}",
+                f"HWND: {info['chat_hwnd']} | Copy mode: {info['copy_mode']}",
+                f"Chat input: ({cx}, {cy})",
+                f"Stop/Send pixel: ({sx}, {sy}) color={stop_col}",
+                f"Copy button: ({px}, {py})",
+            ]
+            if info["warnings"]:
+                lines.append("Warnings: " + "; ".join(info["warnings"]))
+            details_var.set("\n".join(lines))
+            self._refresh_health_badge()
+
+        def _reset_calibration() -> None:
+            if self.controller.running:
+                self.messagebox.showwarning(
+                    "Run Active", "Stop the active run before resetting calibration.", parent=win
+                )
+                return
+            if not self.messagebox.askyesno(
+                "Reset Calibration",
+                "Delete state\\ahk_calibration.json so you can recalibrate from scratch with Ctrl+Alt+C?",
+                parent=win,
+            ):
+                return
+            try:
+                removed = self.controller.clear_calibration()
+            except Exception as exc:
+                self.messagebox.showerror("Reset Failed", str(exc), parent=win)
+                return
+            msg = (
+                "Cleared state\\ahk_calibration.json. Press Ctrl+Alt+C in your chat window to recalibrate."
+                if removed
+                else "No state\\ahk_calibration.json file found."
+            )
+            self._append_log("INFO", msg)
+            self.status_msg_var.set(msg)
+            _refresh_view()
+
+        _refresh_view()
+
+        btns = ttk.Frame(frame)
+        btns.grid(row=2, column=0, sticky="ew")
+        ttk.Button(btns, text="Refresh", command=_refresh_view).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Reset Calibration", command=_reset_calibration).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side=tk.RIGHT)
 
     def _on_close(self) -> None:
         if self._closing:

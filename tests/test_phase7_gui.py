@@ -392,6 +392,43 @@ class TestGuiControllerHeadless(unittest.TestCase):
             self.assertEqual(badge["detail"], "Working")
             self.assertEqual(badge["turn"], "3")
 
+            # Stale exit+busy status when idle falls back to calibration check
+            ctrl.paths["status_path"].write_text(
+                json.dumps({"health": "busy", "health_detail": "Sending", "state": "exit", "turn": 1}),
+                encoding="utf-8",
+            )
+            stale_badge = ctrl.read_health_badge()
+            self.assertEqual(stale_badge["health"], "uncalibrated")
+            self.assertEqual(stale_badge["source"], "local")
+
+            # Calibration info + clear_calibration
+            info_missing = ctrl.read_calibration_info()
+            self.assertFalse(info_missing["exists"])
+            self.assertFalse(info_missing["calibrated"])
+
+            cal_path = ctrl.paths["calibration_path"]
+            cal_path.parent.mkdir(parents=True, exist_ok=True)
+            cal_path.write_text(
+                json.dumps({
+                    "chat_hwnd": 1234,
+                    "chat_window_title_hint": "Gemini",
+                    "chat_input_x": 100,
+                    "chat_input_y": 200,
+                    "stop_btn_x": 300,
+                    "stop_btn_y": 400,
+                    "stop_btn_idle_color": "0x112233",
+                }),
+                encoding="utf-8",
+            )
+            info_ok = ctrl.read_calibration_info()
+            self.assertTrue(info_ok["exists"])
+            self.assertTrue(info_ok["calibrated"])
+            self.assertEqual(info_ok["chat_input"], (100, 200))
+            self.assertEqual(info_ok["stop_btn"], (300, 400))
+            self.assertEqual(info_ok["stop_btn_idle_color"], "0x112233")
+            self.assertTrue(ctrl.clear_calibration())
+            self.assertFalse(ctrl.clear_calibration())
+
     def test_cli_parser_supports_gui_and_rejects_conflicts(self) -> None:
         parser = cli_main.build_arg_parser()
         args = parser.parse_args(["--gui", "--mode", "guarded", "--workflow", "plan", "--skill", "folder_brief"])
