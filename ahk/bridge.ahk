@@ -4,9 +4,6 @@
 
 Persistent()
 
-; CoordMode "Mouse", "Screen" ; use absolute screen coordinates
-; CoordMode "Pixel", "Screen" ; use absolute screen coordinates for pixels ig
-
 ; ============================================================
 ; USER-CONFIGURABLE HOTKEYS (change HOTKEY_TRIGGER if it clashes)
 ; ============================================================
@@ -17,9 +14,10 @@ HOTKEY_RESTART   := "^!r"   ; Ctrl+Alt+R  -> Safety restart (signals Python + re
 HOTKEY_QUIT      := "^!q"   ; Ctrl+Alt+Q  -> Safety quit (signals Python + exits AHK)
 
 ; ============================================================
-; PATHS
+; PATHS (auto-resolved relative to parent of ahk\)
 ; ============================================================
-BASE_DIR      := "G:\Agent"
+BASE_DIR := ""
+SplitPath(A_ScriptDir, , &BASE_DIR)
 SETTINGS_PATH := BASE_DIR . "\config\settings.json"
 CAL_PATH      := BASE_DIR . "\state\ahk_calibration.json"
 IPC_DIR       := BASE_DIR . "\ipc"
@@ -33,9 +31,6 @@ CoordMode("Pixel", "Client")
 
 global gCfg := Map()
 global gLastCmdId := 0
-global gCaptureCmdId := 0
-global gCaptureState := "process"
-global gCaptureTurn := 0
 global gCancelCapture := false
 global gBusy := false
 global gCalStep := 0
@@ -245,7 +240,7 @@ ShowStartupTip() {
 ; STATUS POLLER
 ; ============================================================
 PollStatus() {
-    global gBusy, gLastCmdId, gCaptureCmdId, gCaptureState, gCaptureTurn, gCfg, STATUS_PATH
+    global gBusy, gLastCmdId, gCfg, STATUS_PATH
     if (gBusy)
         return
     if !FileExist(STATUS_PATH)
@@ -286,13 +281,10 @@ PollStatus() {
     }
 
     if (cmd = "send_and_capture") {
-        gCaptureCmdId := cmdId
-        gCaptureState := st.Get("state", "process")
-        gCaptureTurn := Integer(st.Get("turn", 0))
         gBusy := true
         SetTimer(PollStatus, 0)
         try {
-            HandleSendAndCapture(cmdId, gCaptureState, gCaptureTurn)
+            HandleSendAndCapture(cmdId, st.Get("state", "process"), Integer(st.Get("turn", 0)))
         } finally {
             gBusy := false
             SetTimer(PollStatus, gCfg["poll_interval_ms"])
@@ -342,7 +334,6 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         if (gCancelCapture)
             return
 
-        ; Click chat input and paste outgoing.txt directly (no editor needed)
         Click(gCfg["chat_input_x"], gCfg["chat_input_y"])
         Sleep(gCfg["click_settle_ms"])
         if (gCancelCapture)
@@ -368,7 +359,6 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         else
             Send("{Enter}")
 
-        ; Wait for model generation to finish using stop-button pixel check
         if !WaitForGenerationDone(targetHwnd) {
             if (!gCancelCapture)
                 WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Timed out waiting for model response to finish.")
@@ -377,7 +367,6 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         if (gCancelCapture)
             return
 
-        ; Safety buffer after stop pixel returns to idle
         Sleep(gCfg["post_stop_delay_ms"])
         if (gCancelCapture)
             return
@@ -425,17 +414,17 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         }
 
         Critical("On")
-		 try {
-			 if (gCancelCapture)
-				 return
-			 if !AtomicWriteUtf8Raw(INCOMING_PATH, copiedText) {
-				 WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Failed to write ipc\\incoming.json.")
-				 return
-			 }
-			 WriteAhkStatus(stateName, turnNum, "capture_done", cmdId, "Captured response.")
-		 } finally {
-			 Critical("Off")
-		 }
+        try {
+            if (gCancelCapture)
+                return
+            if !AtomicWriteUtf8Raw(INCOMING_PATH, copiedText) {
+                WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Failed to write ipc\incoming.json.")
+                return
+            }
+            WriteAhkStatus(stateName, turnNum, "capture_done", cmdId, "Captured response.")
+        } finally {
+            Critical("Off")
+        }
     } finally {
         if (!gCancelCapture)
             A_Clipboard := oldClip
@@ -475,7 +464,6 @@ ScrollChatToBottom() {
     sx := Integer(gCfg["scroll_click_x"])
     sy := Integer(gCfg["scroll_click_y"])
     if (sx = 0 && sy = 0) {
-        ; Fallback until scroll area is calibrated: above the chat input box
         sx := Max(10, Integer(gCfg["chat_input_x"]))
         sy := Max(10, Integer(gCfg["chat_input_y"]) - 220)
     }
@@ -568,14 +556,12 @@ WaitForGenerationDone(hwnd) {
         return true
     }
 
-    ; Ensure window is active so Client PixelGetColor samples the right coordinates
     if (WinExist("A") != hwnd)
         ActivateChatWindow(hwnd)
 
     startAppearDeadline := A_TickCount + gCfg["start_appear_timeout_ms"]
     responseDeadline := A_TickCount + gCfg["response_timeout_ms"]
 
-    ; Phase 1: wait for generation indicator to appear
     started := false
     while (A_TickCount < startAppearDeadline) {
         if (gCancelCapture)
@@ -598,11 +584,9 @@ WaitForGenerationDone(hwnd) {
         Sleep(100)
     }
 
-    ; If generation already finished very quickly or indicator wasn't seen, still confirm idle once
     if (!started)
         return true
 
-    ; Phase 2: wait for generation indicator to return to idle
     while (A_TickCount < responseDeadline) {
         if (gCancelCapture)
             return false
@@ -790,19 +774,19 @@ AtomicWriteUtf8Raw(path, content) {
         }
     }
     if (!wroteTmp) {
-		ShowTip("Failed to write temp file: " . tmp, 5000)
-		return false
-	}
-	Loop 12 {
-		try {
-			FileMove(tmp, path, 1)
-			return true
-		} catch {
-			Sleep(25)
-		}
-	}
-	ShowTip("Failed to write file: " . path, 5000)
-	return false
+        ShowTip("Failed to write temp file: " . tmp, 5000)
+        return false
+    }
+    Loop 12 {
+        try {
+            FileMove(tmp, path, 1)
+            return true
+        } catch {
+            Sleep(25)
+        }
+    }
+    ShowTip("Failed to write file: " . path, 5000)
+    return false
 }
 
 JsonEscape(str) {
