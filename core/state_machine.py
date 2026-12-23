@@ -40,9 +40,18 @@ class AgentStateMachine:
         self.orch = settings["orchestrator"]
         self.ahk_cfg = settings["ahk"]
 
-        self.ipc_dir = Path(paths["ipc_dir"])
-        self.state_dir = Path(paths["state_dir"])
-        self.log_file = Path(paths["log_file"])
+        repo_root = Path(__file__).resolve().parent.parent
+        raw_base = Path(paths.get("base_dir", "."))
+        base_dir = raw_base if raw_base.is_absolute() else (repo_root / raw_base).resolve()
+
+        def resolve_path(value: str) -> Path:
+            p = Path(value)
+            return p if p.is_absolute() else (base_dir / p).resolve()
+
+        self.base_dir = base_dir
+        self.ipc_dir = resolve_path(paths["ipc_dir"])
+        self.state_dir = resolve_path(paths["state_dir"])
+        self.log_file = resolve_path(paths["log_file"])
 
         self.prompt_init_path = self.ipc_dir / "prompt_init.txt"
         self.task_path = self.ipc_dir / "task.txt"
@@ -56,7 +65,7 @@ class AgentStateMachine:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
 
-        self.sandbox = WorkspaceSandbox(Path(paths["workspace_root"]))
+        self.sandbox = WorkspaceSandbox(resolve_path(paths["workspace_root"]))
         self.dispatcher = ToolDispatcher(self.sandbox, self.limits)
 
         self.poll_sec = max(0.05, float(self.orch.get("poll_interval_ms", 250)) / 1000.0)
@@ -357,7 +366,7 @@ class AgentStateMachine:
         self._save_session()
         self.log("INFO", f"Captured enter context: {self.session['enter_context']}")
         return State.READY
-        
+
     def _do_ready(self) -> State:
         task_text = safe_read_text(self.task_path).strip() if self.task_path.exists() else ""
         outgoing_text = safe_read_text(self.outgoing_path).strip() if self.outgoing_path.exists() else ""
