@@ -509,12 +509,9 @@ def _check_calibration(
     if is_zero_pair("stop_btn_x", "stop_btn_y"):
         issues.append("stop_btn_x/y are (0, 0) or missing")
         fixes.append("run Ctrl+Alt+C Step 2 over the idle Stop/Send pixel")
-    if is_zero_pair("scroll_click_x", "scroll_click_y"):
-        issues.append("scroll_click_x/y are (0, 0) or missing")
-        fixes.append("run Ctrl+Alt+C Step 3 inside empty space in the chat pane")
     if copy_mode == "click" and is_zero_pair("copy_btn_x", "copy_btn_y"):
         issues.append("copy_btn_x/y are (0, 0) or missing for click copy mode")
-        fixes.append("run Ctrl+Alt+C Step 4 over the Copy button")
+        fixes.append("set copy_btn_x/y in config\\settings.json or switch copy_mode to 'keyboard'")
     if not _is_plain_int(cal.get("chat_hwnd", 0)) or int(cal.get("chat_hwnd", 0)) == 0:
         issues.append("chat_hwnd is 0 or missing")
         fixes.append("recalibrate over the target browser window with Ctrl+Alt+C")

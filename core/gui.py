@@ -173,6 +173,43 @@ def format_undo_preview_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_undo_result_text(report: dict[str, Any]) -> tuple[str, bool]:
+    """Format an executed undo report into (message, has_warnings)."""
+    run_id = report.get("run_id", "")
+    restored = report.get("restored", [])
+    deleted = report.get("deleted", [])
+    skipped = report.get("skipped_modified", [])
+    already_missing = report.get("already_missing", [])
+    warnings = report.get("warnings", [])
+    errors = report.get("errors", [])
+    has_warnings = bool(skipped or warnings)
+
+    if not report.get("ok"):
+        lines = [
+            "\n".join(str(e) for e in errors)
+            or str(report.get("error", "Undo failed."))
+        ]
+        if skipped:
+            lines.append(f"\nSkipped (modified after creation, {len(skipped)}):")
+            lines.extend(f"  - {p}" for p in skipped)
+        for warn in warnings:
+            lines.append(f"\nWarning: {warn}")
+        return "\n".join(lines), True
+
+    lines = [
+        f"Undid run {run_id}: restored {len(restored)}, deleted {len(deleted)}."
+    ]
+    if skipped:
+        lines.append(f"\nSkipped (modified after creation, {len(skipped)}):")
+        lines.extend(f"  - {p}" for p in skipped)
+    if already_missing:
+        lines.append(f"\nAlready missing ({len(already_missing)}):")
+        lines.extend(f"  - {p}" for p in already_missing)
+    for warn in warnings:
+        lines.append(f"\nWarning: {warn}")
+    return "\n".join(lines), has_warnings
+
+
 @dataclass
 class _PendingApproval:
     request_id: int
@@ -1412,7 +1449,7 @@ class NoKeyAgentGUI:
     def _on_clear_memory(self) -> None:
         ws_raw = self.workspace_var.get().strip()
         try:
-            mem_path, _ = self.controller.get_memory_path_for(ws_raw or None), False
+            mem_path = self.controller.get_memory_path_for(ws_raw or None)
         except Exception as exc:
             self.messagebox.showerror("Clear Memory Failed", str(exc))
             return
@@ -1639,17 +1676,18 @@ class NoKeyAgentGUI:
         if not self.messagebox.askyesno("Confirm Undo", format_undo_preview_text(preview)):
             return
         result = self.controller.undo_run_by_id(run_id, dry_run=False)
+        msg, has_warnings = format_undo_result_text(result)
+        log_msg = " | ".join(line.strip() for line in msg.splitlines() if line.strip())
         if result.get("ok"):
-            msg = (
-                f"Undid run {run_id}: restored {len(result.get('restored', []))}, "
-                f"deleted {len(result.get('deleted', []))}."
-            )
-            self._append_log("INFO", msg)
-            self.messagebox.showinfo("Undo Complete", msg)
+            if has_warnings:
+                self._append_log("WARN", log_msg)
+                self.messagebox.showwarning("Undo Completed With Warnings", msg)
+            else:
+                self._append_log("INFO", log_msg)
+                self.messagebox.showinfo("Undo Complete", msg)
         else:
-            err_text = "\n".join(result.get("errors", [])) or str(result.get("error", "Undo failed."))
-            self._append_log("ERROR", f"Undo failed for {run_id}: {err_text}")
-            self.messagebox.showerror("Undo Failed", err_text)
+            self._append_log("ERROR", f"Undo failed for {run_id}: {log_msg}")
+            self.messagebox.showerror("Undo Failed", msg)
 
     def _on_open_history(self) -> None:
         tk = self.tk

@@ -4,6 +4,7 @@ state/backups/
 state/history/
 state/memory/
 state/routines/
+state/orchestrator.heartbeat
 logs/*.log
 ipc/outgoing.txt
 ipc/incoming.json

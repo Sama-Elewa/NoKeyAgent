@@ -36,8 +36,6 @@ def _valid_profile(overrides: dict | None = None) -> dict:
         "site": "Google Gemini",
         "chat_window_title_hint": "Gemini",
         "stop_detect_mode": "match_idle",
-        "scroll_end_key": "End",
-        "scroll_settle_ms": 1000,
         "copy_mode": "keyboard",
         "copy_focus_key": "Tab",
         "copy_focus_steps": 3,
@@ -98,8 +96,6 @@ def _write_calibration(repo: Path, overrides: dict | None = None, *, age_days: f
         "stop_btn_x": 1200,
         "stop_btn_y": 800,
         "stop_btn_idle_color": "0x2F2F2F",
-        "scroll_click_x": 500,
-        "scroll_click_y": 400,
         "copy_btn_x": 0,
         "copy_btn_y": 0,
     }
@@ -130,22 +126,20 @@ class TestBrowserProfiles(unittest.TestCase):
         profile_data = _valid_profile({
             "chat_window_title_hint": "Profile Hint",
             "copy_focus_steps": 4,
-            "scroll_settle_ms": 1500,
+            "post_stop_delay_ms": 500,
             "send_method": "ctrl_enter",
-            "scroll_click_x": 222,
-            "scroll_click_y": 333,
+            "chat_input_x": 222,
+            "chat_input_y": 333,
         })
         ahk_overrides = {
             "copy_focus_steps": 5,
-            "scroll_click_x": 444,
-            "scroll_click_y": 555,
+            "chat_input_x": 444,
+            "chat_input_y": 555,
         }
         calibration = {
             "chat_window_title_hint": "Calibrated Window Title",
             "chat_input_x": 100,
             "chat_input_y": 200,
-            "scroll_click_x": 0,  # should NOT wipe non-zero override
-            "scroll_click_y": 666,
         }
 
         merged = merge_ahk_config(
@@ -158,24 +152,22 @@ class TestBrowserProfiles(unittest.TestCase):
         self.assertNotIn("browser", merged)
         self.assertNotIn("site", merged)
         # Profile overrides default
-        self.assertEqual(merged["scroll_settle_ms"], 1500)
+        self.assertEqual(merged["post_stop_delay_ms"], 500)
         self.assertEqual(merged["send_method"], "ctrl_enter")
         # settings.ahk overrides profile
         self.assertEqual(merged["copy_focus_steps"], 5)
         # calibration overrides profile & settings.ahk
         self.assertEqual(merged["chat_window_title_hint"], "Calibrated Window Title")
         self.assertEqual(merged["chat_input_x"], 100)
-        # calibrated 0 preserves non-zero scroll_click_x while non-zero overrides scroll_click_y
-        self.assertEqual(merged["scroll_click_x"], 444)
-        self.assertEqual(merged["scroll_click_y"], 666)
+        self.assertEqual(merged["chat_input_y"], 200)
 
     def test_load_effective_ahk_config_from_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = _build_temp_repo(Path(td))
-            _write_calibration(root, {"chat_window_title_hint": "Cal Title", "scroll_click_x": 0})
+            _write_calibration(root, {"chat_window_title_hint": "Cal Title", "chat_input_x": 910})
             settings = json.loads((root / "config" / "settings.json").read_text(encoding="utf-8"))
             settings["ahk"]["copy_focus_steps"] = 6
-            settings["ahk"]["scroll_click_x"] = 321
+            settings["ahk"]["chat_input_x"] = 321
             effective, warnings = load_effective_ahk_config(
                 settings,
                 root,
@@ -186,7 +178,7 @@ class TestBrowserProfiles(unittest.TestCase):
             self.assertEqual(effective["send_method"], "enter")  # from profile
             self.assertEqual(effective["copy_focus_steps"], 6)   # from settings.ahk
             self.assertEqual(effective["chat_window_title_hint"], "Cal Title")  # from calibration
-            self.assertEqual(effective["scroll_click_x"], 321)   # non-zero preserved over calibrated 0
+            self.assertEqual(effective["chat_input_x"], 910)   # calibration overrides settings.ahk
 
     def test_profile_validation_and_traversal_guards(self) -> None:
         with self.assertRaises(ProfileError):
@@ -199,8 +191,6 @@ class TestBrowserProfiles(unittest.TestCase):
         bad_errors = validate_profile_data({
             "chat_window_title_hint": "",
             "stop_detect_mode": "magic",
-            "scroll_end_key": "End",
-            "scroll_settle_ms": -1,
             "copy_mode": "telepathy",
             "copy_focus_key": "Tab",
             "copy_focus_steps": True,
@@ -268,8 +258,6 @@ class TestConnectionHealthStates(unittest.TestCase):
                 "stop_btn_x": 700,
                 "stop_btn_y": 600,
                 "stop_btn_idle_color": "0x222222",
-                "scroll_click_x": 300,
-                "scroll_click_y": 300,
                 "copy_btn_x": 0,
                 "copy_btn_y": 0,
             }), encoding="utf-8")

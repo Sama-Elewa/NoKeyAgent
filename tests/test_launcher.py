@@ -55,6 +55,17 @@ class TestLaunchAgentBat(unittest.TestCase):
         self.assertIn("WatchOwnerPythonProcess", bridge)
         self.assertIn("g_StartTick", bridge)
 
+    def test_restart_preserves_owner_pid_and_reattaches(self) -> None:
+        runner = (REPO_ROOT / "ahk_python_runner.ps1").read_text(encoding="utf-8")
+        bridge = (REPO_ROOT / "ahk" / "bridge.ahk").read_text(encoding="utf-8")
+        self.assertIn("ahk_restart.flag", bridge)
+        self.assertIn("/restart", bridge)
+        self.assertIn("--owner-pid=", bridge)
+        self.assertIn("FileDelete(", bridge)
+        self.assertIn("ahk_restart.flag", runner)
+        self.assertIn("Find-AhkBridgeProcess", runner)
+        self.assertIn("-ExcludePid $oldAhkPid", runner)
+
     def test_runner_powershell_syntax_and_quoting(self) -> None:
         ps_exe = shutil.which("powershell")
         if not ps_exe:

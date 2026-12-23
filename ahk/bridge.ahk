@@ -64,7 +64,7 @@ Persistent()
 ; ============================================================
 HOTKEY_MANUAL    := "^!m"   ; Ctrl+Alt+M  -> Manually send clipboard as incoming.json
 HOTKEY_TRIGGER   := "^!s"   ; Ctrl+Alt+S  -> Enter capture / Resume
-HOTKEY_CALIBRATE := "^!c"   ; Ctrl+Alt+C  -> 3-step (keyboard copy) or 4-step (click copy) calibrator
+HOTKEY_CALIBRATE := "^!c"   ; Ctrl+Alt+C  -> 2-step calibrator (chat input + idle Stop/Send pixel)
 HOTKEY_RESTART   := "^!r"   ; Ctrl+Alt+R  -> Safety restart (signals Python + reloads AHK)
 HOTKEY_QUIT      := "^!q"   ; Ctrl+Alt+Q  -> Safety quit (signals Python + exits AHK)
 
@@ -171,7 +171,7 @@ OnCalibrateHotkey(*) {
     MouseGetPos(&cx, &cy)
 
     copyMode := gCfg["copy_mode"]
-    totalSteps := (copyMode = "click") ? 4 : 3
+    totalSteps := 2
     windowChanged := (gCalStep > 0 && gCalData.Has("chat_hwnd") && Integer(hoverHwnd) != Integer(gCalData["chat_hwnd"]))
 
     if (gCalStep = 0 || windowChanged) {
@@ -192,44 +192,13 @@ OnCalibrateHotkey(*) {
         return
     }
 
-    if (gCalStep = 1) {
-        col := PixelGetColor(cx, cy)
-        gCalData["stop_btn_x"] := Integer(cx)
-        gCalData["stop_btn_y"] := Integer(cy)
-        gCalData["stop_btn_idle_color"] := col
-        gCalStep := 2
-        ShowTip(
-            "Step 2/" . totalSteps . " saved (Idle pixel: " . col . " at " . cx . "," . cy . ").`n"
-            . "Hover over empty space inside the chat scroll pane (not the sidebar or input box), and press Ctrl+Alt+C.",
-            6500
-        )
-        return
-    }
-
-    if (gCalStep = 2) {
-        gCalData["scroll_click_x"] := Integer(cx)
-        gCalData["scroll_click_y"] := Integer(cy)
-
-        if (copyMode = "click") {
-            gCalStep := 3
-            ShowTip(
-                "Step 3/4 saved (Scroll click: " . cx . "," . cy . ").`n"
-                . "Scroll to the very bottom, hover over the Copy button, and press Ctrl+Alt+C.",
-                6500
-            )
-            return
-        }
-
-        ; Keyboard copy mode finishes at Step 3/3; preserve any prior click coordinates
-        gCalData["copy_btn_x"] := Integer(gCfg.Get("copy_btn_x", 0))
-        gCalData["copy_btn_y"] := Integer(gCfg.Get("copy_btn_y", 0))
-        gCalStep := 0
-        FinishCalibration(totalSteps, copyMode)
-        return
-    }
-
-    gCalData["copy_btn_x"] := Integer(cx)
-    gCalData["copy_btn_y"] := Integer(cy)
+    col := PixelGetColor(cx, cy)
+    gCalData["stop_btn_x"] := Integer(cx)
+    gCalData["stop_btn_y"] := Integer(cy)
+    gCalData["stop_btn_idle_color"] := col
+    ; Preserve any manually configured copy_btn_x/y from settings/profile
+    gCalData["copy_btn_x"] := Integer(gCfg.Get("copy_btn_x", 0))
+    gCalData["copy_btn_y"] := Integer(gCfg.Get("copy_btn_y", 0))
     gCalStep := 0
     FinishCalibration(totalSteps, copyMode)
 }
@@ -252,13 +221,27 @@ FinishCalibration(totalSteps, copyMode) {
 }
 
 OnRestartHotkey(*) {
+    global g_PythonPid, g_AgentRoot
     WriteSimpleEvent("restart")
     ShowTip("Restarting agent bridge...", 1000)
     Sleep(150)
+    if (g_PythonPid > 0) {
+        flagPath := g_AgentRoot . "\state\ahk_restart.flag"
+        if AtomicWriteUtf8Raw(flagPath, String(A_TickCount)) {
+            try {
+                Run('"' . A_AhkPath . '" /restart "' . A_ScriptFullPath . '" --owner-pid=' . g_PythonPid)
+                return
+            } catch {
+                try FileDelete(flagPath)
+            }
+        }
+    }
     Reload()
 }
 
 OnQuitHotkey(*) {
+    global g_AgentRoot
+    try FileDelete(g_AgentRoot . "\state\ahk_restart.flag")
     WriteSimpleEvent("quit")
     ShowTip("Quitting agent bridge...", 1000)
     Sleep(150)
@@ -297,7 +280,7 @@ WriteSimpleEvent(eventName) {
 ShowStartupTip() {
     global gCfg, HOTKEY_TRIGGER, HOTKEY_MANUAL, gActiveProfile, gHealth, gHealthDetail
     copyMode := gCfg["copy_mode"]
-    stepsLabel := (copyMode = "click") ? "4-step" : "3-step"
+    stepsLabel := "2-step"
     profileLabel := (gActiveProfile != "") ? gActiveProfile : "defaults"
     targetLabel := gCfg["chat_hwnd"] ? ("hwnd " . gCfg["chat_hwnd"]) : "uncalibrated"
     detailLine := (gHealthDetail != "") ? ("`n" . gHealthDetail) : ""
@@ -387,7 +370,7 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         return
     }
     if (gCfg["copy_mode"] = "click" && gCfg["copy_btn_x"] = 0 && gCfg["copy_btn_y"] = 0) {
-        FailCapture(stateName, turnNum, cmdId, "Copy button not calibrated. Run Ctrl+Alt+C.", "uncalibrated")
+        FailCapture(stateName, turnNum, cmdId, "Copy button coordinates not set for click mode in config\settings.json.", "uncalibrated")
         return
     }
     if !FileExist(OUTGOING_PATH) {
@@ -478,10 +461,6 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         if (gCancelCapture)
             return
 
-        ScrollChatToBottom()
-        if (gCancelCapture)
-            return
-
         copiedText := ""
         retries := gCfg["copy_retries"]
         Loop retries {
@@ -559,29 +538,6 @@ ActivateChatWindow(hwnd) {
     return true
 }
 
-ScrollChatToBottom() {
-    global gCfg, gCancelCapture
-    if (gCancelCapture)
-        return
-    sx := Integer(gCfg["scroll_click_x"])
-    sy := Integer(gCfg["scroll_click_y"])
-    if (sx = 0 && sy = 0) {
-        sx := Max(10, Integer(gCfg["chat_input_x"]))
-        sy := Max(10, Integer(gCfg["chat_input_y"]) - 220)
-    }
-
-    Click(sx, sy)
-    Sleep(gCfg["click_settle_ms"])
-    if (gCancelCapture)
-        return
-
-    endKey := Trim(StrReplace(StrReplace(String(gCfg["scroll_end_key"]), "{", ""), "}", ""))
-    if (endKey = "")
-        endKey := "End"
-    Send("{" . endKey . "}")
-    Sleep(gCfg["scroll_settle_ms"])
-}
-
 TriggerCopyAction() {
     global gCfg, gCancelCapture
     if (gCancelCapture)
@@ -592,17 +548,8 @@ TriggerCopyAction() {
         return
     }
 
-    if (gCfg["copy_anchor"] = "scroll_area") {
-        ax := Integer(gCfg["scroll_click_x"])
-        ay := Integer(gCfg["scroll_click_y"])
-        if (ax = 0 && ay = 0) {
-            ax := Integer(gCfg["chat_input_x"])
-            ay := Integer(gCfg["chat_input_y"])
-        }
-    } else {
-        ax := Integer(gCfg["chat_input_x"])
-        ay := Integer(gCfg["chat_input_y"])
-    }
+    ax := Integer(gCfg["chat_input_x"])
+    ay := Integer(gCfg["chat_input_y"])
 
     focusKey := Trim(StrReplace(StrReplace(String(gCfg["copy_focus_key"]), "{", ""), "}", ""))
     if (focusKey = "")
@@ -736,7 +683,7 @@ RefreshHealth(forceWrite := false) {
         newDetail := "Chat input not calibrated. Press Ctrl+Alt+C over the target chat window."
     } else if (gCfg["copy_mode"] = "click" && gCfg["copy_btn_x"] = 0 && gCfg["copy_btn_y"] = 0) {
         newHealth := "uncalibrated"
-        newDetail := "Copy button not calibrated for click mode. Press Ctrl+Alt+C."
+        newDetail := "Copy button coordinates not set for click mode in config\settings.json."
     } else if (!ResolveChatHwnd()) {
         newHealth := "window_missing"
         hint := gCfg["chat_window_title_hint"]
@@ -870,16 +817,11 @@ LoadConfig() {
         "copy_btn_x", 0,
         "copy_btn_y", 0,
         "copy_mode", "keyboard",
-        "copy_anchor", "chat_input",
         "copy_focus_key", "Tab",
         "copy_focus_steps", 3,
         "copy_focus_step_delay_ms", 120,
         "copy_activate_key", "Enter",
         "copy_activate_delay_ms", 120,
-        "scroll_click_x", 0,
-        "scroll_click_y", 0,
-        "scroll_end_key", "End",
-        "scroll_settle_ms", 1000,
         "copy_retries", 3,
         "clip_wait_sec", 3.0,
         "send_method", "enter",
@@ -927,8 +869,6 @@ LoadConfig() {
             cal := JsonParse(FileRead(CAL_PATH, "UTF-8"))
             if (cal is Map) {
                 for k, v in cal {
-                    if ((k = "scroll_click_x" || k = "scroll_click_y") && Integer(v) = 0 && Integer(gCfg.Get(k, 0)) != 0)
-                        continue
                     gCfg[k] := v
                 }
             }
@@ -949,11 +889,10 @@ SaveCalibration(path, data) {
         . '"stop_btn_x":' . Integer(data["stop_btn_x"]) . ','
         . '"stop_btn_y":' . Integer(data["stop_btn_y"]) . ','
         . '"stop_btn_idle_color":"' . JsonEscape(data["stop_btn_idle_color"]) . '",'
-        . '"scroll_click_x":' . Integer(data.Get("scroll_click_x", 0)) . ','
-        . '"scroll_click_y":' . Integer(data.Get("scroll_click_y", 0)) . ','
         . '"copy_btn_x":' . Integer(data.Get("copy_btn_x", 0)) . ','
         . '"copy_btn_y":' . Integer(data.Get("copy_btn_y", 0))
         . '}'
+
     AtomicWriteUtf8Raw(path, json)
 }
 

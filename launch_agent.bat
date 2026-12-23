@@ -14,6 +14,9 @@ set "MODE="
 set "WORKFLOW="
 set "SKILL="
 set "LIST_SKILLS=0"
+set "USE_MEMORY=0"
+set "NO_MEMORY=0"
+set "RUN_ROUTINE="
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -60,8 +63,25 @@ if /i "%~1"=="--skill" (
     shift
     goto parse_args
 )
+if /i "%~1"=="--use-memory" (
+    set "USE_MEMORY=1"
+    shift
+    goto parse_args
+)
+if /i "%~1"=="--no-memory" (
+    set "NO_MEMORY=1"
+    shift
+    goto parse_args
+)
+if /i "%~1"=="--run-routine" (
+    if "%~2"=="" goto err_missing_routine
+    set "RUN_ROUTINE=%~2"
+    shift
+    shift
+    goto parse_args
+)
 echo [ERROR] Unknown argument: "%~1"
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -85,17 +105,38 @@ exit /b 1
 
 :err_missing_skill
 echo [ERROR] Missing value after --skill.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+pause
+exit /b 1
+
+:err_missing_routine
+echo [ERROR] Missing value after --run-routine.
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :args_done
+if "%USE_MEMORY%"=="1" if "%NO_MEMORY%"=="1" goto err_memory_conflict
+if "%GUI%"=="1" if defined RUN_ROUTINE goto err_gui_routine_conflict
 if "%LIST_SKILLS%"=="1" (
     if "%GUI%"=="1" goto err_gui_list_conflict
     if defined SKILL goto err_list_skills_conflict
+    if defined RUN_ROUTINE goto err_list_skills_routine_conflict
+    if "%USE_MEMORY%"=="1" goto err_list_skills_memory_conflict
+    if "%NO_MEMORY%"=="1" goto err_list_skills_memory_conflict
     goto args_ready
 )
 goto ws_check
+
+:err_memory_conflict
+echo [ERROR] --use-memory cannot be combined with --no-memory.
+pause
+exit /b 1
+
+:err_gui_routine_conflict
+echo [ERROR] --gui cannot be combined with --run-routine.
+pause
+exit /b 1
 
 :err_gui_list_conflict
 echo [ERROR] --gui cannot be combined with --list-skills.
@@ -104,6 +145,16 @@ exit /b 1
 
 :err_list_skills_conflict
 echo [ERROR] --list-skills cannot be combined with --skill.
+pause
+exit /b 1
+
+:err_list_skills_routine_conflict
+echo [ERROR] --list-skills cannot be combined with --run-routine.
+pause
+exit /b 1
+
+:err_list_skills_memory_conflict
+echo [ERROR] --list-skills cannot be combined with --use-memory or --no-memory.
 pause
 exit /b 1
 
@@ -270,6 +321,9 @@ if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"
 if defined MODE echo [INFO] Mode: %MODE%
 if defined WORKFLOW echo [INFO] Workflow: %WORKFLOW%
 if defined SKILL echo [INFO] Skill: %SKILL%
+if "%USE_MEMORY%"=="1" echo [INFO] Memory: enabled
+if "%NO_MEMORY%"=="1" echo [INFO] Memory: disabled
+if defined RUN_ROUTINE echo [INFO] Routine: %RUN_ROUTINE%
 
 set "RUNNER_PS1=%AGENT_DIR%\ahk_python_runner.ps1"
 set "RUNNER_ARGS=-AhkExe "%AHK_EXE%" -AhkScript "%AHK_SCRIPT%" -PyExe "%PY_EXE%" -PyScript "%PY_SCRIPT%""
@@ -278,6 +332,9 @@ if defined WORKSPACE_DIR set "RUNNER_ARGS=%RUNNER_ARGS% -Workspace "%WORKSPACE_D
 if defined MODE set "RUNNER_ARGS=%RUNNER_ARGS% -Mode "%MODE%""
 if defined WORKFLOW set "RUNNER_ARGS=%RUNNER_ARGS% -Workflow "%WORKFLOW%""
 if defined SKILL set "RUNNER_ARGS=%RUNNER_ARGS% -Skill "%SKILL%""
+if "%USE_MEMORY%"=="1" set "RUNNER_ARGS=%RUNNER_ARGS% -UseMemory"
+if "%NO_MEMORY%"=="1" set "RUNNER_ARGS=%RUNNER_ARGS% -NoMemory"
+if defined RUN_ROUTINE set "RUNNER_ARGS=%RUNNER_ARGS% -RunRoutine "%RUN_ROUTINE%"
 
 start "%WIN_TITLE%" /d "%AGENT_DIR%" cmd /k powershell -NoProfile -ExecutionPolicy Bypass -File "%RUNNER_PS1%" %RUNNER_ARGS%
 exit /b 0

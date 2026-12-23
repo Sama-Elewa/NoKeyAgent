@@ -11,8 +11,6 @@ PROFILE_METADATA_KEYS = frozenset({"name", "description", "browser", "site", "no
 REQUIRED_PROFILE_KEYS: tuple[str, ...] = (
     "chat_window_title_hint",
     "stop_detect_mode",
-    "scroll_end_key",
-    "scroll_settle_ms",
     "copy_mode",
     "copy_focus_key",
     "copy_focus_steps",
@@ -45,16 +43,11 @@ DEFAULT_AHK_CONFIG: dict[str, Any] = {
     "copy_btn_x": 0,
     "copy_btn_y": 0,
     "copy_mode": "keyboard",
-    "copy_anchor": "chat_input",
     "copy_focus_key": "Tab",
     "copy_focus_steps": 3,
     "copy_focus_step_delay_ms": 120,
     "copy_activate_key": "Enter",
     "copy_activate_delay_ms": 120,
-    "scroll_click_x": 0,
-    "scroll_click_y": 0,
-    "scroll_end_key": "End",
-    "scroll_settle_ms": 1000,
     "copy_retries": 3,
     "clip_wait_sec": 3.0,
     "send_method": "enter",
@@ -122,7 +115,7 @@ def validate_profile_data(data: Any, *, source_name: str = "profile") -> list[st
         if key not in data:
             errors.append(f"Missing required key '{key}'.")
 
-    for str_key in ("chat_window_title_hint", "scroll_end_key", "copy_focus_key"):
+    for str_key in ("chat_window_title_hint", "copy_focus_key"):
         if str_key in data:
             val = data[str_key]
             if not isinstance(val, str) or not val.strip():
@@ -148,11 +141,6 @@ def validate_profile_data(data: Any, *, source_name: str = "profile") -> list[st
             errors.append(
                 f"'send_method' must be one of {sorted(VALID_SEND_METHODS)}, got {val!r}."
             )
-
-    if "scroll_settle_ms" in data:
-        val = data["scroll_settle_ms"]
-        if not _is_plain_int(val) or val < 0:
-            errors.append(f"'scroll_settle_ms' must be an integer >= 0, got {val!r}.")
 
     if "copy_focus_steps" in data:
         val = data["copy_focus_steps"]
@@ -193,9 +181,6 @@ def merge_ahk_config(
 ) -> dict[str, Any]:
     """Merge AHK config with strict precedence:
     defaults < profile_data < ahk_overrides < calibration.
-
-    Matches bridge.ahk behavior for zero scroll_click_x/scroll_click_y in calibration:
-    a calibrated 0 does not wipe a non-zero value from lower layers.
     """
     merged = dict(DEFAULT_AHK_CONFIG if defaults is None else defaults)
 
@@ -209,14 +194,6 @@ def merge_ahk_config(
 
     if isinstance(calibration, dict):
         for k, v in calibration.items():
-            if (
-                k in ("scroll_click_x", "scroll_click_y")
-                and _is_plain_int(v)
-                and v == 0
-                and _is_plain_int(merged.get(k, 0))
-                and merged.get(k, 0) != 0
-            ):
-                continue
             merged[k] = v
 
     return merged

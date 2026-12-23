@@ -5,8 +5,6 @@
   "site": "Google Gemini",
   "chat_window_title_hint": "Gemini",
   "stop_detect_mode": "match_idle",
-  "scroll_end_key": "End",
-  "scroll_settle_ms": 1000,
   "copy_mode": "keyboard",
   "copy_focus_key": "Tab",
   "copy_focus_steps": 3,

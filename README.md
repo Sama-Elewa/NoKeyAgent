@@ -2,14 +2,14 @@
 
 Zero-API local tool loop connecting web AI chats (tested with Google Gemini in Mozilla Firefox on Windows) to a local Python orchestrator using AutoHotkey v2 as lightweight UI glue.
 
-No API keys are required. AutoHotkey handles only window focus, pasting prompts, detecting when generation finishes, scrolling, and copying replies. Python owns everything else: state management, atomic file IPC, UTF-8/BOM sanitization, workspace sandboxing, tool dispatch, and circuit breakers.
+No API keys are required. AutoHotkey handles only window focus, pasting prompts, detecting when generation finishes, and copying replies. Python owns everything else: state management, atomic file IPC, UTF-8/BOM sanitization, workspace sandboxing, tool dispatch, and circuit breakers.
 
 ## Features
 
 - **Zero-API local tool loop:** Drive a browser chat session with a structured JSON tool protocol (`list_dir`, `search_files`, `read_file`, `write_file`, `replace_in_file`, `run_command`, `ask_user`, `finish`).
 - **Portable out of the box:** Paths in `config/settings.json`, `ahk/bridge.ahk`, and `launch_agent.bat` resolve automatically relative to the repository folder.
 - **Keyboard-based Copy support:** Uses `Shift+Tab` x3 + `Enter` from the chat input box by default, so variable-height responses never break Copy button targeting. Pixel-click Copy mode is still available.
-- **Mode-aware calibration:** `Ctrl+Alt+C` automatically runs a 3-step calibration in `keyboard` copy mode (or 4 steps in `click` mode) and restarts if you switch windows mid-calibration.
+- **2-step calibration:** `Ctrl+Alt+C` captures only the chat input bar and idle Stop/Send pixel (restarting if you switch windows mid-calibration), with no scrolling or empty-area clicks.
 - **Manual clipboard rescue (`Ctrl+Alt+M`):** If someone touches the laptop or auto-copy misses a turn, copy the AI reply manually and press `Ctrl+Alt+M` to cancel any in-flight capture and feed the reply directly into Python (works mid-capture, in `enter`, `blocked waiting`, and `blocked suspended`).
 - **Workspace sandbox:** File paths are restricted to `workspace/` with checks against `..` traversal, absolute escapes, sibling prefix collisions, symlink escapes, null bytes, and reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
 - **Windows-safe sanitization & atomic IPC:** All IPC writes use `.tmp` + atomic replace (`os.replace` / `FileMove`). Strips UTF-8 BOMs and invisible characters, extracts balanced JSON objects from fenced replies (even when JSON strings contain inner triple backticks), and writes `.bat`/`.cmd` files with CRLF endings while keeping all other files on LF.
@@ -124,10 +124,7 @@ python "core\main.py"
 Hover over the target browser window and press `Ctrl+Alt+C` at each step. Tooltips guide you through the exact count:
 
 1. **Step 1 — Chat input box:** Hover over the prompt input box and press `Ctrl+Alt+C`. Saves `chat_hwnd`, `chat_window_title_hint`, `chat_input_x`, and `chat_input_y`.
-2. **Step 2 — Idle Stop/Send pixel:** Make sure the model is **idle**, hover over the Stop/Send button area, and press `Ctrl+Alt+C`. Saves `stop_btn_x`, `stop_btn_y`, and `stop_btn_idle_color`.
-3. **Step 3 — Scroll area:** Hover over empty background inside the chat transcript pane (not the sidebar or input box) and press `Ctrl+Alt+C`. Saves `scroll_click_x` and `scroll_click_y`.
-   - In **`keyboard` copy mode** (default), calibration finishes here (**3/3**) and preserves any previously saved Copy coordinates.
-4. **Step 4 — Copy button (`click` mode only):** Scroll to the bottom, hover over the Copy button, and press `Ctrl+Alt+C`. Saves `copy_btn_x` and `copy_btn_y` (**4/4**).
+2. **Step 2 — Idle Stop/Send pixel:** Make sure the model is **idle**, hover over the Stop/Send button area, and press `Ctrl+Alt+C`. Saves `stop_btn_x`, `stop_btn_y`, and `stop_btn_idle_color`, finishing calibration (**2/2**) and preserving any `copy_btn_x`/`copy_btn_y` configured for `click` mode.
 
 Recalibrating over a new browser window automatically overwrites `state\ahk_calibration.json` and reloads the config. Run `launch_agent.bat --fresh` (or delete `state\session.json`) when switching to a brand-new chat thread.
 
@@ -135,7 +132,7 @@ Recalibrating over a new browser window automatically overwrites `state\ahk_cali
 
 1. Confirm the task instructions are saved in `ipc\task.txt`.
 2. Focus the target window (captured as `enter_context`) and press **`Ctrl+Alt+S`**.
-3. Leave mouse and keyboard idle while AHK pastes `ipc\outgoing.txt`, waits for the Stop pixel to return to idle, scrolls to the bottom, copies the reply, and writes `ipc\incoming.json`.
+3. Leave mouse and keyboard idle while AHK pastes `ipc\outgoing.txt`, waits for the Stop pixel to return to idle, re-activates the window, copies the reply via `Shift+Tab` x3 + `Enter` (no scrolling or empty-area clicks), and writes `ipc\incoming.json`.
 4. Python validates the JSON, runs all tool calls in `workspace/`, logs results to `logs\agent.log`, and sends `tool_results` back until the model calls `finish` or `ask_user`.
 
 ## Hotkeys
@@ -145,7 +142,7 @@ Defined at the top of `ahk\bridge.ahk`:
 | Hotkey | Action |
 | :--- | :--- |
 | `Ctrl+Alt+S` | **Trigger / Resume:** Captures `enter_context` in `enter`, or resumes from `ready suspended`, `blocked waiting`, and `blocked suspended`. |
-| `Ctrl+Alt+C` | **Calibrate:** 3-step (`keyboard` copy) or 4-step (`click` copy) wizard. Restarts at Step 1 if you switch windows mid-calibration. |
+| `Ctrl+Alt+C` | **Calibrate:** 2-step wizard (chat input bar + idle Stop/Send pixel). Restarts at Step 1 if you switch windows mid-calibration. |
 | `Ctrl+Alt+M` | **Manual capture:** Writes your current clipboard to `ipc\incoming.json`, cancels any in-flight auto-copy, and emits `manual_capture` (`enter`, `blocked waiting`, `blocked suspended`, or during active capture). |
 | `Ctrl+Alt+R` | **Safety restart:** Signals Python to reset error counters and return to `enter`, then reloads `bridge.ahk`. |
 | `Ctrl+Alt+Q` | **Safety quit:** Signals Python to exit and closes `bridge.ahk`. |
@@ -219,7 +216,6 @@ All paths default to relative values resolved against the repository root (`"."`
     "start_appear_timeout_ms": 10000,
     "response_timeout_ms": 180000,
     "post_stop_delay_ms": 250,
-    "copy_anchor": "chat_input",
     "copy_focus_step_delay_ms": 120,
     "copy_activate_key": "Enter",
     "copy_activate_delay_ms": 120,
@@ -237,15 +233,15 @@ All paths default to relative values resolved against the repository root (`"."`
 Browser and UI selector defaults live in `ahk\profiles\<name>.json` and are selected via the top-level `profile` key in `config\settings.json`. Both `core\main.py` and `ahk\bridge.ahk` merge settings with strict precedence:
 
 1. Built-in defaults
-2. `ahk\profiles\<profile>.json` (selectors: `chat_window_title_hint`, `stop_detect_mode`, `scroll_end_key`, `scroll_settle_ms`, `copy_mode`, `copy_focus_key`, `copy_focus_steps`, `send_method`)
+2. `ahk\profiles\<profile>.json` (selectors: `chat_window_title_hint`, `stop_detect_mode`, `copy_mode`, `copy_focus_key`, `copy_focus_steps`, `send_method`)
 3. `config\settings.json` -> `ahk` (optional local overrides)
-4. `state\ahk_calibration.json` (highest priority; a calibrated `0` for `scroll_click_x`/`scroll_click_y` does not overwrite a non-zero override)
+4. `state\ahk_calibration.json` (highest priority)
 
 **Currently supported & tested profile:**
 
 | Profile | Browser | Web UI | Notes |
 | :--- | :--- | :--- | :--- |
-| `gemini_firefox` | Mozilla Firefox (Windows) | Google Gemini | Default profile (`keyboard` copy via `Shift+Tab` x3 -> `Enter`, `match_idle` stop detection, `End` scroll key). |
+| `gemini_firefox` | Mozilla Firefox (Windows) | Google Gemini | Default profile (`keyboard` copy via `Shift+Tab` x3 -> `Enter` from chat input, `match_idle` stop detection). |
 
 Other browsers (Chrome, Edge, Brave, etc.) and other web chat UIs are **not** bundled or verified yet. To experiment with another UI, copy `ahk\profiles\gemini_firefox.json` to a new filename, adjust the selector keys, point `"profile"` to it in `config\settings.json`, run `python core\main.py --doctor`, and recalibrate with `Ctrl+Alt+C`.
 
@@ -343,7 +339,6 @@ Other top-level sections:
 ## Troubleshooting
 
 - **Wrong window gets pasted into (or nothing happens):** `bridge.ahk` locks onto `chat_hwnd` in `state\ahk_calibration.json` first, falling back to `chat_window_title_hint`. Run `Ctrl+Alt+C` on the window you want to target (keep that chat as the active tab). Closing and reopening a browser window changes its `hwnd`.
-- **Scrolling (`End`) does not reach the bottom:** Make sure `scroll_click_x`/`scroll_click_y` lands inside the open message column (not the sidebar), use `"End"` instead of `"NumpadEnd"` when NumLock is on, and raise `scroll_settle_ms` if smooth scrolling is still moving.
 - **Keyboard Copy misses the Copy button:** Adjust `copy_focus_steps` (e.g., `2` or `4`) in `ahk\profiles\gemini_firefox.json` (or override it under `ahk` in `config\settings.json`) and press `Ctrl+Alt+R`.
 - **Auto-copy failed or someone moved the mouse:** Copy the latest AI reply in the browser and press `Ctrl+Alt+M` to feed it directly into `ipc\incoming.json` and continue without re-sending the prompt.
 - **`protocol_error` on valid-looking JSON:** Make sure `ipc\prompt_init.txt` requires a triple-backtick `json` fence, and confirm `core\sanitizer.py` uses balanced-brace extraction rather than a non-greedy regex.
