@@ -6,7 +6,7 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 
 ## Features
 
-- **Zero-API local tool loop:** Drive a browser chat session with a structured JSON tool protocol (`list_dir`, `read_file`, `write_file`, `replace_in_file`, `run_command`, `ask_user`, `finish`).
+- **Zero-API local tool loop:** Drive a browser chat session with a structured JSON tool protocol (`list_dir`, `search_files`, `read_file`, `write_file`, `replace_in_file`, `run_command`, `ask_user`, `finish`).
 - **Portable out of the box:** Paths in `config/settings.json`, `ahk/bridge.ahk`, and `launch_agent.bat` resolve automatically relative to the repository folder.
 - **Keyboard-based Copy support:** Uses `Shift+Tab` x3 + `Enter` from the chat input box by default, so variable-height responses never break Copy button targeting. Pixel-click Copy mode is still available.
 - **Mode-aware calibration:** `Ctrl+Alt+C` automatically runs a 3-step calibration in `keyboard` copy mode (or 4 steps in `click` mode) and restarts if you switch windows mid-calibration.
@@ -25,6 +25,7 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |   `-- settings.json            # Portable paths, limits, timeouts, orchestrator & AHK settings
 |-- core/
 |   |-- __init__.py
+|   |-- doc_reader.py            # Optional read-only .docx / .pdf text extraction
 |   |-- history.py               # Pre-edit backups, created-file manifest, JSONL ledger & undo
 |   |-- main.py                  # Orchestrator entry point
 |   |-- permissions.py           # Permission presets, overrides & inline console approvals
@@ -92,10 +93,12 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
   ```bat
   launch_agent.bat --fresh
   ```
-- **Target an external project folder and/or choose a permission mode** (flags work in any order):
+- **Target an external project folder, permission mode, and/or workflow** (flags work in any order):
   ```bat
   launch_agent.bat --fresh --workspace "D:\Projects\my_app" --mode guarded
   launch_agent.bat --mode read_only --workspace "D:\Projects\my_app"
+  launch_agent.bat --fresh --workflow ask --workspace "D:\Projects\my_app"
+  launch_agent.bat --fresh --workflow plan --mode guarded --workspace "D:\Projects\my_app"
   ```
   Recommended for everyday/shared use: **`guarded`** (auto-allows reads, prompts before edits and commands).
 
@@ -172,7 +175,8 @@ Up to `max_tool_calls_per_turn` calls (default `15`) run sequentially per turn:
 | Tool | Arguments | Purpose |
 | :--- | :--- | :--- |
 | `list_dir` | `path` (opt, `"."`), `max_depth` (opt, `1`-`4`) | List files and directories inside `workspace/`. |
-| `read_file` | `path`, `start_line` (opt, `1`), `end_line` (opt, `400`) | Read 1-indexed inclusive UTF-8 line range. |
+| `search_files` | `query`, `regex` (opt), `case_sensitive` (opt), `path` (opt), `glob` (opt), `max_results` (opt, `50`) | Read-only search inside `workspace/`; skips binaries and ignored dirs (`.git`, `__pycache__`, `node_modules`). |
+| `read_file` | `path`, `start_line` (opt, `1`), `end_line` (opt, `400`) | Read 1-indexed inclusive UTF-8 line range; optional read-only `.docx` (`python-docx`) / `.pdf` (`pypdf`) extraction. |
 | `write_file` | `path`, `content` | Create parent folders and write atomically (UTF-8 no BOM; CRLF for `.bat`/`.cmd`, LF otherwise). |
 | `replace_in_file` | `path`, `search`, `replace` | Replace `search` only if it appears **exactly once**. |
 | `run_command` | `cmd`, `timeout` (opt, `1`-`120`), `shell` (`"cmd"` \| `"powershell"`) | Run a command with `cwd` forced to `workspace/`; returns `exit_code`, `stdout`, `stderr`, `timed_out`. |
@@ -235,6 +239,14 @@ All paths default to relative values resolved against the repository root (`"."`
 - **`read_only`:** Auto-allows `list_dir` and `read_file`; denies `write_file`, `replace_in_file`, and `run_command` without crashing or tripping the error circuit breaker.
 - **Per-tool `overrides`:** Optional map of tool name (`list_dir`, `read_file`, `write_file`, `replace_in_file`, `run_command`) to `"allow"`, `"ask"`, or `"deny"`.
 - **Approval prompt keys:** `[y]` approve once, `[a]` allow this tool for the current session, `[n]` deny (optional one-line reason sent back to the model), `[v]` view full preview/diff, `[q]` abort cleanly to `exit`. User and policy denials do **not** count toward `max_consecutive_errors`.
+
+### Workflows (`--workflow ask|plan|do`)
+
+Orthogonal to `--mode` (defaults to `do` so existing launches behave identically):
+
+- **`ask`:** Forces `read_only` permissions and injects an addendum directing the model to inspect files with `list_dir` / `search_files` / `read_file`, cite relative filenames + line numbers, and call `finish`.
+- **`plan`:** Starts `read_only` and asks the model to submit a structured plan (steps, files to read, files to change, commands needed, risks) via `ask_user`. Approving (`[y]`) transitions automatically to `do` under your chosen `--mode` (`guarded` or `auto`) without restarting; declining (`[e]`) sends feedback back and keeps the session in `plan` (`read_only`).
+- **`do`:** Standard execution using the chosen `--mode` preset.
 
 ### Automatic Backups, Undo & Run History (`history`)
 

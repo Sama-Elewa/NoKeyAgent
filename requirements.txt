@@ -1,2 +1,6 @@
 # Pure Python 3.10+ standard library only - no external packages required.
 # AHK V2.
+#
+# Optional document-reading dependencies (for read_file on .docx / .pdf):
+# python-docx>=1.1.0
+# pypdf>=4.0.0

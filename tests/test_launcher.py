@@ -24,7 +24,7 @@ class TestLaunchAgentBat(unittest.TestCase):
             "setlocal EnableExtensions\r\n"
             "set \"AGENT_DIR=%~dp0\"\r\n"
             + section.replace("\r\n", "\n").replace("\n", "\r\n")
-            + "echo RESULT FRESH=%FRESH% WS=\"%WORKSPACE_DIR%\" MODE=%MODE%\r\n"
+            + "echo RESULT FRESH=%FRESH% WS=\"%WORKSPACE_DIR%\" MODE=%MODE% WF=%WORKFLOW%\r\n"
             + "exit /b 0\r\n"
         )
 
@@ -59,28 +59,32 @@ class TestLaunchAgentBat(unittest.TestCase):
                 )
 
             cases = [
-                ([], 0, 'RESULT FRESH=0 WS="" MODE='),
-                (["--fresh"], 0, 'RESULT FRESH=1 WS="" MODE='),
-                (["--workspace", str(target)], 0, f'RESULT FRESH=0 WS="{target}" MODE='),
-                (["--fresh", "--workspace", str(target)], 0, f'RESULT FRESH=1 WS="{target}" MODE='),
-                (["--workspace", str(target), "--fresh"], 0, f'RESULT FRESH=1 WS="{target}" MODE='),
-                (["--workspace", "my proj"], 0, f'RESULT FRESH=0 WS="{target}" MODE='),
-                (["--workspace", f"{target}\\"], 0, f'RESULT FRESH=0 WS="{target}" MODE='),
-                (["--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded'),
-                (["--mode", "READ_ONLY"], 0, 'RESULT FRESH=0 WS="" MODE=read_only'),
+                ([], 0, 'RESULT FRESH=0 WS="" MODE= WF='),
+                (["--fresh"], 0, 'RESULT FRESH=1 WS="" MODE= WF='),
+                (["--workspace", str(target)], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF='),
+                (["--fresh", "--workspace", str(target)], 0, f'RESULT FRESH=1 WS="{target}" MODE= WF='),
+                (["--workspace", str(target), "--fresh"], 0, f'RESULT FRESH=1 WS="{target}" MODE= WF='),
+                (["--workspace", "my proj"], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF='),
+                (["--workspace", f"{target}\\"], 0, f'RESULT FRESH=0 WS="{target}" MODE= WF='),
+                (["--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded WF='),
+                (["--mode", "READ_ONLY"], 0, 'RESULT FRESH=0 WS="" MODE=read_only WF='),
+                (["--workflow", "ASK"], 0, 'RESULT FRESH=0 WS="" MODE= WF=ask'),
+                (["--workflow", "plan", "--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded WF=plan'),
                 (
                     ["--mode", "AUTO", "--workspace", str(target), "--fresh"],
                     0,
-                    f'RESULT FRESH=1 WS="{target}" MODE=auto',
+                    f'RESULT FRESH=1 WS="{target}" MODE=auto WF=',
                 ),
                 (
-                    ["--fresh", "--mode", "guarded", "--workspace", str(target)],
+                    ["--fresh", "--mode", "guarded", "--workspace", str(target), "--workflow", "DO"],
                     0,
-                    f'RESULT FRESH=1 WS="{target}" MODE=guarded',
+                    f'RESULT FRESH=1 WS="{target}" MODE=guarded WF=do',
                 ),
                 (["--workspace"], 1, "Missing path after --workspace"),
                 (["--mode"], 1, "Missing value after --mode"),
                 (["--mode", "yolo"], 1, "Invalid --mode value"),
+                (["--workflow"], 1, "Missing value after --workflow"),
+                (["--workflow", "brainstorm"], 1, "Invalid --workflow value"),
                 (["--workspace", str(base / "missing_dir")], 1, "Workspace folder does not exist"),
                 (["--bogus"], 1, "Unknown argument"),
             ]

@@ -6,10 +6,10 @@ import time
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from core.history import DEFAULT_MAX_RUNS_KEPT, RunHistory, format_run_summary
-from core.permissions import PermissionGate
+from core.permissions import PermissionGate, parse_permissions_config
 from core.sandbox import WorkspaceSandbox
 from core.sanitizer import (
     atomic_write_json,
@@ -32,6 +32,70 @@ class State(str, Enum):
 
 
 PROTECTED_REPO_DIRS = ("core", "ahk", "config", "state", "ipc", ".git")
+VALID_WORKFLOWS = ("ask", "plan", "do")
+MUTATING_TOOLS = frozenset({"write_file", "replace_in_file", "run_command"})
+WORKFLOW_PLACEHOLDER = "{{WORKFLOW_ADDENDUM}}"
+
+WORKFLOW_ADDENDUMS: dict[str, str] = {
+    "ask": (
+        "WORKFLOW: ask (read-only)\n"
+        "- Write/edit tools and run_command are disabled by policy for this run.\n"
+        "- Use list_dir, search_files, and read_file to inspect files.\n"
+        "- Cite exact relative filenames and line numbers for every finding.\n"
+        "- Do not attempt write_file, replace_in_file, or run_command.\n"
+        "- Call finish with a clear, concise answer."
+    ),
+    "plan": (
+        "WORKFLOW: plan (read-only until approved, then transitions to do)\n"
+        "- Phase 1 (read-only): inspect with list_dir, search_files, and read_file. "
+        "Do not call write_file, replace_in_file, or run_command yet.\n"
+        "- Submit a structured step-by-step plan via ask_user covering:\n"
+        "  1. Steps (ordered)\n"
+        "  2. Files to read\n"
+        "  3. Files to change\n"
+        "  4. Commands needed\n"
+        "  5. Risks / edge cases\n"
+        "- Put the full plan in ask_user.question with options [\"Approve plan\", \"Revise plan\"].\n"
+        "- After approval, the orchestrator transitions automatically to 'do' under the user's chosen permission mode; "
+        "if feedback is returned, revise and re-submit via ask_user."
+    ),
+    "do": "",
+}
+
+
+def normalize_workflow(raw: Any) -> str:
+    """Validate and normalize workflow name ('ask' | 'plan' | 'do')."""
+    if raw is None:
+        return "do"
+    if not isinstance(raw, str):
+        raise ValueError("Workflow must be a string ('ask', 'plan', or 'do').")
+    wf = raw.strip().lower()
+    if wf not in VALID_WORKFLOWS:
+        raise ValueError(
+            f"Invalid workflow {raw!r}. Expected one of: {', '.join(VALID_WORKFLOWS)}."
+        )
+    return wf
+
+
+def get_workflow_addendum(workflow: str) -> str:
+    return WORKFLOW_ADDENDUMS.get(normalize_workflow(workflow), "")
+
+
+def _build_read_only_gate(
+    base_overrides: dict[str, str],
+    input_fn: Callable[[str], str],
+    output_fn: Callable[[str], Any],
+) -> PermissionGate:
+    ro_overrides = dict(base_overrides)
+    for tool_name in MUTATING_TOOLS:
+        if tool_name in ro_overrides and ro_overrides[tool_name] != "deny":
+            ro_overrides[tool_name] = "deny"
+    return PermissionGate(
+        preset="read_only",
+        overrides=ro_overrides,
+        input_fn=input_fn,
+        output_fn=output_fn,
+    )
 
 
 def _now_iso() -> str:
@@ -109,6 +173,9 @@ class AgentStateMachine:
         mode_override: str | None = None,
         permission_gate: PermissionGate | None = None,
         run_history: RunHistory | None = None,
+        workflow_override: str | None = None,
+        input_fn: Callable[[str], str] | None = None,
+        output_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self.settings = settings
         paths = settings["paths"]
@@ -117,6 +184,9 @@ class AgentStateMachine:
         self.history_cfg = raw_hist if isinstance(raw_hist, dict) else {}
         self.orch = settings["orchestrator"]
         self.ahk_cfg = settings["ahk"]
+
+        raw_wf = workflow_override if workflow_override is not None else settings.get("workflow", "do")
+        self.workflow: str = normalize_workflow(raw_wf)
 
         repo_root = Path(__file__).resolve().parent.parent
         raw_base = Path(paths.get("base_dir", "."))
@@ -127,10 +197,34 @@ class AgentStateMachine:
             return p if p.is_absolute() else (base_dir / p).resolve()
 
         if permission_gate is not None:
+            target_preset = permission_gate.preset
+            target_overrides = dict(permission_gate.overrides)
+            io_in = input_fn if input_fn is not None else permission_gate._input_fn
+            io_out = output_fn if output_fn is not None else permission_gate._output_fn
+        else:
+            target_preset, target_overrides = parse_permissions_config(
+                settings.get("permissions"), mode_override=mode_override
+            )
+            io_in = input_fn if input_fn is not None else input
+            io_out = output_fn if output_fn is not None else print
+
+        self._target_preset: str = target_preset
+        self._target_overrides: dict[str, str] = target_overrides
+        self._input_fn: Callable[[str], str] = io_in
+        self._output_fn: Callable[[str], Any] = io_out
+
+        if self.workflow in ("ask", "plan"):
+            self.permission_gate = _build_read_only_gate(
+                self._target_overrides, self._input_fn, self._output_fn
+            )
+        elif permission_gate is not None:
             self.permission_gate = permission_gate
         else:
-            self.permission_gate = PermissionGate.from_settings(
-                settings, mode_override=mode_override
+            self.permission_gate = PermissionGate(
+                preset=self._target_preset,
+                overrides=self._target_overrides,
+                input_fn=self._input_fn,
+                output_fn=self._output_fn,
             )
 
         if workspace_override is not None:
@@ -379,9 +473,27 @@ class AgentStateMachine:
         init_template = safe_read_text(self.prompt_init_path).strip()
         if not init_template:
             raise ValueError("ipc\\prompt_init.txt is empty.")
+        addendum = get_workflow_addendum(self.workflow)
+        if WORKFLOW_PLACEHOLDER in init_template:
+            if addendum:
+                rendered = init_template.replace(WORKFLOW_PLACEHOLDER, addendum)
+            else:
+                rendered = init_template.replace(f"{WORKFLOW_PLACEHOLDER}\n\n", "").replace(
+                    WORKFLOW_PLACEHOLDER, ""
+                )
+            init_template = rendered.strip()
+        elif addendum:
+            marker = "--- INITIAL CONTEXT ---"
+            if marker in init_template:
+                before, after = init_template.rsplit(marker, 1)
+                init_template = f"{before.rstrip()}\n\n{addendum}\n\n{marker}{after}".strip()
+            else:
+                init_template = f"{init_template}\n\n{addendum}".strip()
         context_obj = {
             "type": "initial_task",
             "turn": 1,
+            "workflow": self.workflow,
+            "permission_mode": self.permission_gate.preset,
             "workspace_root": str(self.sandbox.root),
             "enter_context": self.session.get("enter_context", {}),
             "task": task_text,
@@ -392,11 +504,149 @@ class AgentStateMachine:
         obj = {
             "type": "new_task",
             "turn": int(self.session.get("turn", 0)) + 1,
+            "workflow": self.workflow,
+            "permission_mode": self.permission_gate.preset,
             "workspace_root": str(self.sandbox.root),
             "enter_context": self.session.get("enter_context", {}),
             "task": task_text,
         }
         return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+    def _transition_plan_to_do(self) -> None:
+        """Switch workflow from 'plan' to 'do' under the user's chosen permission preset."""
+        prev_workflow = self.workflow
+        prev_mode = self.permission_gate.preset
+        self.workflow = "do"
+        self.permission_gate = PermissionGate(
+            preset=self._target_preset,
+            overrides=self._target_overrides,
+            input_fn=self._input_fn,
+            output_fn=self._output_fn,
+        )
+        self.dispatcher.permission_gate = self.permission_gate
+        self.log(
+            "INFO",
+            f"Workflow transition: {prev_workflow} -> {self.workflow} "
+            f"(permission mode: {prev_mode} -> {self.permission_gate.preset})",
+        )
+
+    def _handle_plan_approval(
+        self,
+        completed_results: list[dict[str, Any]],
+        plan_question: str,
+        options: list[str],
+        max_turns: int,
+    ) -> State:
+        out = self._output_fn
+        out("")
+        out("=" * 60)
+        out(f"=== PLAN APPROVAL REQUIRED (target mode: {self._target_preset}) ===")
+        out(plan_question)
+        if options:
+            out("Options:")
+            for opt in options:
+                out(f"  - {opt}")
+        if self._target_preset == "read_only":
+            out("Note: target mode is 'read_only'; writes/commands will remain denied after approval.")
+        out("-" * 60)
+
+        while True:
+            try:
+                choice_raw = self._input_fn(
+                    f"[y] Approve & switch to 'do' ({self._target_preset} mode)  "
+                    "[e] Edit/decline with feedback  [q] Abort > "
+                )
+            except (EOFError, KeyboardInterrupt):
+                out("\n[PLAN] Input aborted; exiting cleanly.")
+                self._run_status = "aborted"
+                self._finish_summary = "Plan approval interrupted by user."
+                atomic_write_text(self.outgoing_path, "")
+                self._reset_errors()
+                self._last_block_reason = ""
+                return State.EXIT
+
+            choice = choice_raw.strip().lower()
+            if choice in ("y", "yes", "approve"):
+                self._transition_plan_to_do()
+                reply_payload: dict[str, Any] = {
+                    "type": "user_reply",
+                    "turn": int(self.session.get("turn", 0)),
+                    "workflow": "do",
+                    "permission_mode": self.permission_gate.preset,
+                    "plan_approved": True,
+                    "completed_results": completed_results,
+                    "question": plan_question,
+                    "options": options,
+                    "answer": (
+                        f"Plan approved. Workflow transitioned from 'plan' to 'do' "
+                        f"(permission mode: '{self.permission_gate.preset}'). Proceed with execution."
+                    ),
+                }
+                success_log = (
+                    f"Plan approved; continuing in 'do' workflow ({self.permission_gate.preset}) -> process."
+                )
+                break
+            if choice in ("e", "edit", "n", "no", "decline", "revise"):
+                try:
+                    feedback_raw = self._input_fn("Feedback / edits to revise the plan: ")
+                except (EOFError, KeyboardInterrupt):
+                    out("\n[PLAN] Input aborted; exiting cleanly.")
+                    self._run_status = "aborted"
+                    self._finish_summary = "Plan feedback interrupted by user."
+                    atomic_write_text(self.outgoing_path, "")
+                    self._reset_errors()
+                    self._last_block_reason = ""
+                    return State.EXIT
+                feedback = feedback_raw.strip() or (
+                    "Plan declined. Please revise the plan and re-submit via ask_user."
+                )
+                self.log("INFO", "Plan feedback received; staying in 'plan' workflow (read_only).")
+                reply_payload = {
+                    "type": "user_reply",
+                    "turn": int(self.session.get("turn", 0)),
+                    "workflow": "plan",
+                    "permission_mode": self.permission_gate.preset,
+                    "plan_approved": False,
+                    "completed_results": completed_results,
+                    "question": plan_question,
+                    "options": options,
+                    "answer": feedback,
+                }
+                success_log = "Plan feedback sent; staying in 'plan' workflow -> process."
+                break
+            if choice in ("q", "quit", "abort"):
+                out("[PLAN] Aborting run cleanly.")
+                self.log("INFO", "Plan aborted by user.")
+                self._run_status = "aborted"
+                self._finish_summary = "Plan aborted by user."
+                atomic_write_text(self.outgoing_path, "")
+                self._reset_errors()
+                self._last_block_reason = ""
+                return State.EXIT
+            out("Invalid choice. Enter y, e, or q.")
+
+        self._reset_errors()
+        self._last_block_reason = ""
+        if int(self.session.get("turn", 0)) >= max_turns:
+            msg = f"Reached max_turns ({max_turns}) at plan approval. Inspect outputs before continuing."
+            self._last_block_reason = msg
+            self.log("WARN", msg)
+            reply_payload["notes"] = msg
+            atomic_write_json(self.outgoing_path, reply_payload)
+            return State.BLOCKED_SUSPENDED
+
+        self.session["turn"] = int(self.session.get("turn", 0)) + 1
+        atomic_write_json(self.outgoing_path, reply_payload)
+        self._save_session()
+        ok, send_err, override = self._send_and_capture()
+        if override is not None:
+            return override
+        if not ok:
+            self._last_block_reason = send_err
+            self.log("ERROR", f"Send/capture failed after plan response: {send_err}")
+            return State.BLOCKED_SUSPENDED
+        self.log("INFO", success_log)
+        return State.PROCESS
 
     def _build_tool_results(self, results: list[dict[str, Any]], notes: str = "") -> str:
         obj = {
@@ -426,6 +676,14 @@ class AgentStateMachine:
             else ""
         )
         self.log("INFO", f"Permission mode: {self.permission_gate.preset}{overrides_note}")
+        if self.workflow == "plan":
+            self.log(
+                "INFO",
+                f"Workflow: plan (active mode: {self.permission_gate.preset}, "
+                f"target mode after approval: {self._target_preset})",
+            )
+        else:
+            self.log("INFO", f"Workflow: {self.workflow}")
         task_preview = ""
         if self.task_path.exists():
             try:
@@ -640,6 +898,13 @@ class AgentStateMachine:
 
         if outcome.control == "ask_user":
             assert outcome.control_payload is not None
+            if self.workflow == "plan":
+                return self._handle_plan_approval(
+                    outcome.results,
+                    outcome.control_payload["question"],
+                    outcome.control_payload["options"],
+                    max_turns,
+                )
             reply_template = {
                 "type": "user_reply",
                 "turn": int(self.session.get("turn", 0)),

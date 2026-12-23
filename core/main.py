@@ -17,7 +17,7 @@ from core.history import (
 )
 from core.permissions import VALID_PRESETS
 from core.sanitizer import safe_read_json
-from core.state_machine import AgentStateMachine
+from core.state_machine import AgentStateMachine, VALID_WORKFLOWS
 
 
 def resolve_state_dir(settings: dict[str, Any], repo_root: Path = BASE_DIR) -> Path:
@@ -86,6 +86,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Permission preset for this run: auto (no prompts), guarded "
             "(prompt before writes/commands), or read_only (deny writes/commands). "
             "Overrides permissions.preset in config/settings.json."
+        ),
+    )
+    parser.add_argument(
+        "--workflow",
+        choices=VALID_WORKFLOWS,
+        default="do",
+        help=(
+            "Workflow mode (orthogonal to --mode): ask (read-only Q&A), plan "
+            "(read-only until plan approved via console, then switches to do under --mode), "
+            "or do (standard execution, default)."
         ),
     )
     history_group = parser.add_mutually_exclusive_group()
@@ -172,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             settings,
             workspace_override=args.workspace,
             mode_override=args.mode,
+            workflow_override=args.workflow,
         )
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

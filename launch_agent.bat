@@ -10,6 +10,7 @@ set "SESSION_FILE=%AGENT_DIR%\state\session.json"
 set "FRESH=0"
 set "WORKSPACE_DIR="
 set "MODE="
+set "WORKFLOW="
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -32,20 +33,33 @@ if /i "%~1"=="--mode" (
     shift
     goto parse_args
 )
+if /i "%~1"=="--workflow" (
+    if "%~2"=="" goto err_missing_workflow
+    set "WORKFLOW=%~2"
+    shift
+    shift
+    goto parse_args
+)
 echo [ERROR] Unknown argument: "%~1"
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do]
 pause
 exit /b 1
 
 :err_missing_ws
 echo [ERROR] Missing path after --workspace.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do]
 pause
 exit /b 1
 
 :err_missing_mode
 echo [ERROR] Missing value after --mode.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do]
+pause
+exit /b 1
+
+:err_missing_workflow
+echo [ERROR] Missing value after --workflow.
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do]
 pause
 exit /b 1
 
@@ -63,21 +77,40 @@ pause
 exit /b 1
 
 :mode_check
-if not defined MODE goto args_ready
+if not defined MODE goto workflow_check
 if /i "%MODE%"=="auto" (
     set "MODE=auto"
-    goto args_ready
+    goto workflow_check
 )
 if /i "%MODE%"=="guarded" (
     set "MODE=guarded"
-    goto args_ready
+    goto workflow_check
 )
 if /i "%MODE%"=="read_only" (
     set "MODE=read_only"
-    goto args_ready
+    goto workflow_check
 )
 echo [ERROR] Invalid --mode value: "%MODE%" (expected auto, guarded, or read_only)
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do]
+pause
+exit /b 1
+
+:workflow_check
+if not defined WORKFLOW goto args_ready
+if /i "%WORKFLOW%"=="ask" (
+    set "WORKFLOW=ask"
+    goto args_ready
+)
+if /i "%WORKFLOW%"=="plan" (
+    set "WORKFLOW=plan"
+    goto args_ready
+)
+if /i "%WORKFLOW%"=="do" (
+    set "WORKFLOW=do"
+    goto args_ready
+)
+echo [ERROR] Invalid --workflow value: "%WORKFLOW%" (expected ask, plan, or do)
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do]
 pause
 exit /b 1
 
@@ -171,24 +204,14 @@ start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
 
 timeout /t 2 /nobreak >nul
 
-if defined WORKSPACE_DIR goto launch_check_mode
-if defined MODE goto launch_mode_only
+set "PY_ARGS="
+if defined WORKSPACE_DIR set "PY_ARGS=%PY_ARGS% --workspace "%WORKSPACE_DIR%""
+if defined MODE set "PY_ARGS=%PY_ARGS% --mode %MODE%"
+if defined WORKFLOW set "PY_ARGS=%PY_ARGS% --workflow %WORKFLOW%"
+
 echo [INFO] Starting Python orchestrator...
-start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%""
-exit /b 0
-
-:launch_mode_only
-echo [INFO] Starting Python orchestrator in mode: %MODE%
-start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --mode %MODE%"
-exit /b 0
-
-:launch_check_mode
-if defined MODE goto launch_ws_and_mode
-echo [INFO] Starting Python orchestrator with workspace: "%WORKSPACE_DIR%"
-start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --workspace "%WORKSPACE_DIR%""
-exit /b 0
-
-:launch_ws_and_mode
-echo [INFO] Starting Python orchestrator with workspace: "%WORKSPACE_DIR%" (mode: %MODE%)
-start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --workspace "%WORKSPACE_DIR%" --mode %MODE%"
+if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"
+if defined MODE echo [INFO] Mode: %MODE%
+if defined WORKFLOW echo [INFO] Workflow: %WORKFLOW%
+start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%"%PY_ARGS%"
 exit /b 0

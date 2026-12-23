@@ -19,30 +19,36 @@ AVAILABLE TOOLS:
    args: { "path": "." (optional), "max_depth": 2 (optional, 1-4) }
    Lists files and directories inside the workspace.
 
-2. read_file
-   args: { "path": "rel/path", "start_line": 1 (optional), "end_line": 400 (optional) }
-   Reads exact UTF-8 text from a file (1-indexed inclusive line range).
+2. search_files
+   args: { "query": "text or pattern", "regex": false (optional), "case_sensitive": false (optional), "path": "." (optional), "glob": "*.py" (optional), "max_results": 50 (optional, max 200) }
+   Read-only search inside the workspace. Skips binary files and ignored dirs (.git, __pycache__, node_modules, etc.). Returns {path, line, snippet} matches.
 
-3. write_file
+3. read_file
+   args: { "path": "rel/path", "start_line": 1 (optional), "end_line": 400 (optional) }
+   Reads exact UTF-8 text from a file (1-indexed inclusive line range). Also supports optional read-only text extraction for .docx (requires python-docx) and .pdf (requires pypdf).
+
+4. write_file
    args: { "path": "rel/path", "content": "full file text" }
    Creates parent folders automatically and writes the file atomically.
    Prefer write_file over .bat scripts when creating folders/files.
 
-4. replace_in_file
+5. replace_in_file
    args: { "path": "rel/path", "search": "exact unique text", "replace": "new text" }
    Replaces "search" ONLY if it appears EXACTLY ONCE in the file (otherwise returns an error).
    Always use read_file first if unsure of exact content.
 
-5. run_command
+6. run_command
    args: { "cmd": "command string", "timeout": 30 (optional, 1-120), "shell": "cmd" | "powershell" (optional, default "cmd") }
    Runs a command with cwd forced to the workspace root. Returns exit_code, stdout, stderr, and timed_out.
 
-6. ask_user
+7. ask_user
    args: { "question": "clear question", "options": ["opt A", "opt B"] (optional) }
-   Pauses the loop and asks the user when a major decision is required. Stops further calls in the batch.
+   Pauses the loop and asks the user when a major decision is required (or submits a plan in plan workflow). Stops further calls in the batch.
 
-7. finish
+8. finish
    args: { "summary": "brief completion summary" }
    Marks the task complete and exits the loop. Stops further calls in the batch.
+
+{{WORKFLOW_ADDENDUM}}
 
 --- INITIAL CONTEXT ---

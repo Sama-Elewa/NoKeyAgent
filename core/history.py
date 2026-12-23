@@ -213,6 +213,15 @@ def summarize_tool_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             "path": _truncate_str(args.get("path", "."), 200),
             "max_depth": args.get("max_depth"),
         }
+    if tool == "search_files":
+        return {
+            "query": _truncate_str(args.get("query", ""), 200),
+            "regex": bool(args.get("regex", False)),
+            "case_sensitive": bool(args.get("case_sensitive", False)),
+            "path": _truncate_str(args.get("path", "."), 200),
+            "glob": _truncate_str(args.get("glob", ""), 120) if args.get("glob") else None,
+            "max_results": args.get("max_results"),
+        }
     if tool == "ask_user":
         return {"question": _truncate_str(args.get("question", ""), MAX_LEDGER_TEXT_CHARS)}
     if tool == "finish":
@@ -253,6 +262,12 @@ def summarize_tool_output(
             out["path"] = data.get("path")
             out["count"] = data.get("count")
             out["truncated"] = data.get("truncated")
+        elif tool == "search_files" and "count" in data:
+            out["path"] = data.get("path")
+            out["count"] = data.get("count")
+            out["truncated"] = data.get("truncated")
+            out["files_scanned"] = data.get("files_scanned")
+            out["skipped_binary"] = data.get("skipped_binary")
         elif data.get("reason"):
             out["reason"] = _truncate_str(data.get("reason", ""), 200)
     if error:

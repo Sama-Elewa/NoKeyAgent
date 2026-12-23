@@ -8,12 +8,13 @@ VALID_PRESETS = ("auto", "guarded", "read_only")
 VALID_ACTIONS = frozenset({"allow", "ask", "deny"})
 CONTROL_TOOLS = frozenset({"ask_user", "finish"})
 ACTION_TOOLS = frozenset(
-    {"list_dir", "read_file", "write_file", "replace_in_file", "run_command"}
+    {"list_dir", "search_files", "read_file", "write_file", "replace_in_file", "run_command"}
 )
 
 PRESET_POLICIES: dict[str, dict[str, str]] = {
     "auto": {
         "list_dir": "allow",
+        "search_files": "allow",
         "read_file": "allow",
         "write_file": "allow",
         "replace_in_file": "allow",
@@ -21,6 +22,7 @@ PRESET_POLICIES: dict[str, dict[str, str]] = {
     },
     "guarded": {
         "list_dir": "allow",
+        "search_files": "allow",
         "read_file": "allow",
         "write_file": "ask",
         "replace_in_file": "ask",
@@ -28,6 +30,7 @@ PRESET_POLICIES: dict[str, dict[str, str]] = {
     },
     "read_only": {
         "list_dir": "allow",
+        "search_files": "allow",
         "read_file": "allow",
         "write_file": "deny",
         "replace_in_file": "deny",

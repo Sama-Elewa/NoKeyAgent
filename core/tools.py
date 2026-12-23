@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.doc_reader import DocumentReadError, extract_document_text, is_supported_document
 from core.history import BackupError, RunHistory
 from core.permissions import PermissionGate, PermissionPreview
 from core.sandbox import SandboxError, WorkspaceSandbox
@@ -20,6 +23,7 @@ from core.sanitizer import (
 ALLOWED_TOOLS = frozenset(
     {
         "list_dir",
+        "search_files",
         "read_file",
         "write_file",
         "replace_in_file",
@@ -28,6 +32,90 @@ ALLOWED_TOOLS = frozenset(
         "finish",
     }
 )
+
+SEARCH_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".tox",
+        "dist",
+        "build",
+    }
+)
+DEFAULT_SEARCH_MAX_RESULTS = 50
+MAX_SEARCH_RESULTS_LIMIT = 200
+MAX_SEARCH_FILE_BYTES = 5 * 1024 * 1024
+MAX_SEARCH_SNIPPET_CHARS = 240
+_BINARY_SNIFF_BYTES = 8192
+
+
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX-style glob pattern supporting *, ?, and **."""
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = pattern.find("]", i + 1)
+            if j == -1:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                body = pattern[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("[" + body + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _match_search_glob(rel_from_target: str, filename: str, pattern: str) -> bool:
+    norm_pat = pattern.replace("\\", "/").strip()
+    if not norm_pat:
+        return True
+    if "/" not in norm_pat:
+        return fnmatch.fnmatchcase(filename.lower(), norm_pat.lower())
+    norm_rel = rel_from_target.replace("\\", "/").lower()
+    return bool(_compile_glob(norm_pat.lower()).match(norm_rel))
+
+
+def _truncate_snippet(line: str, match_start: int, max_chars: int = MAX_SEARCH_SNIPPET_CHARS) -> str:
+    clean = line.strip()
+    if len(line) <= max_chars:
+        return clean if clean else line
+    half = max(20, (max_chars - 6) // 2)
+    start = max(0, match_start - half)
+    end = start + max_chars - 6
+    if end > len(line):
+        end = len(line)
+        start = max(0, end - (max_chars - 6))
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(line) else ""
+    return f"{prefix}{line[start:end].strip()}{suffix}"
 
 
 def _kill_process_tree(pid: int) -> None:
@@ -646,6 +734,157 @@ class ToolDispatcher:
             "entries": entries,
         }, True
 
+    def _tool_search_files(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        query = args.get("query")
+        if not isinstance(query, str) or not query:
+            raise ValueError("'query' must be a non-empty string.")
+
+        use_regex = args.get("regex", False)
+        if not isinstance(use_regex, bool):
+            raise ValueError("'regex' must be a boolean.")
+
+        case_sensitive = args.get("case_sensitive", False)
+        if not isinstance(case_sensitive, bool):
+            raise ValueError("'case_sensitive' must be a boolean.")
+
+        rel_path = args.get("path", ".")
+        if not isinstance(rel_path, str):
+            raise ValueError("'path' must be a string.")
+
+        glob_raw = args.get("glob")
+        if glob_raw is not None and not isinstance(glob_raw, str):
+            raise ValueError("'glob' must be a string if provided.")
+        glob_pattern = glob_raw.strip() if isinstance(glob_raw, str) and glob_raw.strip() else None
+
+        max_limit = int(self.limits.get("max_search_results", MAX_SEARCH_RESULTS_LIMIT))
+        max_results = args.get("max_results", DEFAULT_SEARCH_MAX_RESULTS)
+        if not isinstance(max_results, int) or isinstance(max_results, bool) or max_results < 1:
+            raise ValueError("'max_results' must be an integer >= 1.")
+        max_results = max(1, min(max_results, max(1, max_limit)))
+
+        if use_regex:
+            flags = 0 if case_sensitive else re.IGNORECASE
+            try:
+                compiled = re.compile(query, flags)
+            except re.error as exc:
+                return {"error": f"Invalid regex pattern {query!r}: {exc}"}, False
+            needle_cmp = ""
+        else:
+            compiled = None
+            needle_cmp = query if case_sensitive else query.lower()
+
+        target = self.sandbox.resolve_path(rel_path, must_exist=True)
+        matches: list[dict[str, Any]] = []
+        files_scanned = 0
+        skipped_binary = 0
+        skipped_large = 0
+        truncated = False
+        visited_dirs: set[str] = set()
+
+        def scan_file(resolved: Path, rel_from_target: str) -> None:
+            nonlocal files_scanned, skipped_binary, skipped_large, truncated
+            if truncated:
+                return
+            if glob_pattern and not _match_search_glob(rel_from_target, resolved.name, glob_pattern):
+                return
+            try:
+                size = resolved.stat().st_size
+            except OSError:
+                return
+            if size > MAX_SEARCH_FILE_BYTES:
+                skipped_large += 1
+                return
+            try:
+                raw = resolved.read_bytes()
+            except OSError:
+                return
+            if b"\x00" in raw[:_BINARY_SNIFF_BYTES]:
+                skipped_binary += 1
+                return
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                skipped_binary += 1
+                return
+            if text.startswith("\ufeff"):
+                text = text[1:]
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            files_scanned += 1
+            ws_rel = self.sandbox.relative_posix(resolved)
+            for line_no, line in enumerate(text.split("\n"), start=1):
+                match_pos = -1
+                if compiled is not None:
+                    m = compiled.search(line)
+                    if m is not None:
+                        match_pos = m.start()
+                else:
+                    hay = line if case_sensitive else line.lower()
+                    match_pos = hay.find(needle_cmp)
+                if match_pos == -1:
+                    continue
+                if len(matches) >= max_results:
+                    truncated = True
+                    return
+                matches.append(
+                    {
+                        "path": ws_rel,
+                        "line": line_no,
+                        "snippet": _truncate_snippet(line, match_pos),
+                    }
+                )
+
+        def walk_dir(current: Path, rel_prefix: str) -> None:
+            if truncated:
+                return
+            dir_key = os.path.normcase(str(current))
+            if dir_key in visited_dirs:
+                return
+            visited_dirs.add(dir_key)
+            try:
+                children = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                return
+            for child in children:
+                if truncated:
+                    return
+                if child.is_dir() and child.name.lower() in SEARCH_IGNORED_DIRS:
+                    continue
+                try:
+                    resolved = child.resolve(strict=True)
+                    if not self.sandbox._is_within_root(resolved):
+                        continue
+                except OSError:
+                    continue
+                child_rel = f"{rel_prefix}/{child.name}" if rel_prefix else child.name
+                if resolved.is_dir():
+                    if resolved.name.lower() in SEARCH_IGNORED_DIRS:
+                        continue
+                    walk_dir(resolved, child_rel)
+                elif resolved.is_file():
+                    scan_file(resolved, child_rel)
+
+        if target.is_file():
+            scan_file(target, target.name)
+        else:
+            walk_dir(target, "")
+
+        result: dict[str, Any] = {
+            "query": query,
+            "regex": use_regex,
+            "case_sensitive": case_sensitive,
+            "path": self.sandbox.relative_posix(target),
+            "glob": glob_pattern,
+            "count": len(matches),
+            "max_results": max_results,
+            "truncated": truncated,
+            "files_scanned": files_scanned,
+            "skipped_binary": skipped_binary,
+            "matches": matches,
+        }
+        if skipped_large:
+            result["skipped_large"] = skipped_large
+        return result, True
+
     def _tool_read_file(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         rel_path = args.get("path")
         if not isinstance(rel_path, str):
@@ -669,22 +908,54 @@ class ToolDispatcher:
             end_line = start_line + max_lines - 1
             truncated = True
 
-        content = safe_read_text(target)
+        rel_posix = self.sandbox.relative_posix(target)
+        doc_format: str | None = None
+        if is_supported_document(target):
+            doc_format = target.suffix.lower().lstrip(".")
+            try:
+                content = extract_document_text(target)
+            except DocumentReadError as exc:
+                err_payload: dict[str, Any] = {
+                    "error": str(exc),
+                    "path": rel_posix,
+                    "format": doc_format,
+                }
+                if exc.missing_package:
+                    err_payload["missing_package"] = exc.missing_package
+                return err_payload, False
+        else:
+            content = safe_read_text(target)
+
         lines = content.split("\n")
         total_lines = len(lines)
         actual_end = min(end_line, total_lines)
-        if actual_end < total_lines and end_line < total_lines:
+        if actual_end < total_lines:
             truncated = True
 
         selected = lines[start_line - 1 : actual_end] if start_line <= total_lines else []
-        return {
-            "path": self.sandbox.relative_posix(target),
+        selected_text = "\n".join(selected)
+
+        max_chars = int(self.limits.get("max_output_chars", 6000))
+        head_chars = int(self.limits.get("output_head_chars", 2000))
+        tail_chars = int(self.limits.get("output_tail_chars", 4000))
+        if len(selected_text) > max_chars:
+            selected_text, char_trunc = truncate_text(
+                selected_text, max_chars, head_chars, tail_chars
+            )
+            if char_trunc:
+                truncated = True
+
+        result: dict[str, Any] = {
+            "path": rel_posix,
             "total_lines": total_lines,
             "start_line": start_line,
             "end_line": actual_end,
             "truncated": truncated,
-            "content": "\n".join(selected),
-        }, True
+            "content": selected_text,
+        }
+        if doc_format is not None:
+            result["format"] = doc_format
+        return result, True
 
     def _tool_write_file(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         rel_path = args.get("path")
