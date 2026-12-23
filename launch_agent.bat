@@ -8,6 +8,7 @@ set "PY_SCRIPT=%AGENT_DIR%\core\main.py"
 set "SESSION_FILE=%AGENT_DIR%\state\session.json"
 
 set "FRESH=0"
+set "GUI=0"
 set "WORKSPACE_DIR="
 set "MODE="
 set "WORKFLOW="
@@ -18,6 +19,11 @@ set "LIST_SKILLS=0"
 if "%~1"=="" goto args_done
 if /i "%~1"=="--fresh" (
     set "FRESH=1"
+    shift
+    goto parse_args
+)
+if /i "%~1"=="--gui" (
+    set "GUI=1"
     shift
     goto parse_args
 )
@@ -55,40 +61,46 @@ if /i "%~1"=="--skill" (
     goto parse_args
 )
 echo [ERROR] Unknown argument: "%~1"
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_ws
 echo [ERROR] Missing path after --workspace.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_mode
 echo [ERROR] Missing value after --mode.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_workflow
 echo [ERROR] Missing value after --workflow.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_skill
 echo [ERROR] Missing value after --skill.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :args_done
 if "%LIST_SKILLS%"=="1" (
+    if "%GUI%"=="1" goto err_gui_list_conflict
     if defined SKILL goto err_list_skills_conflict
     goto args_ready
 )
 goto ws_check
+
+:err_gui_list_conflict
+echo [ERROR] --gui cannot be combined with --list-skills.
+pause
+exit /b 1
 
 :err_list_skills_conflict
 echo [ERROR] --list-skills cannot be combined with --skill.
@@ -123,7 +135,7 @@ if /i "%MODE%"=="read_only" (
     goto workflow_check
 )
 echo [ERROR] Invalid --mode value: "%MODE%" (expected auto, guarded, or read_only)
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -142,7 +154,7 @@ if /i "%WORKFLOW%"=="do" (
     goto args_ready
 )
 echo [ERROR] Invalid --workflow value: "%WORKFLOW%" (expected ask, plan, or do)
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -155,9 +167,6 @@ if not defined AHK_EXE for %%I in (AutoHotkey64.exe) do if not "%%~$PATH:I"=="" 
 if not defined AHK_EXE if exist "%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe" set "AHK_EXE=%ProgramFiles%\AutoHotkey\v2\AutoHotkey64.exe"
 if not defined AHK_EXE if exist "%ProgramFiles(x86)%\AutoHotkey\v2\AutoHotkey64.exe" set "AHK_EXE=%ProgramFiles(x86)%\AutoHotkey\v2\AutoHotkey64.exe"
 if not defined AHK_EXE if exist "%LocalAppData%\Programs\AutoHotkey\v2\AutoHotkey64.exe" set "AHK_EXE=%LocalAppData%\Programs\AutoHotkey\v2\AutoHotkey64.exe"
-
-if not defined PY_EXE for %%I in (python.exe) do if not "%%~$PATH:I"=="" set "PY_EXE=%%~$PATH:I"
-if not defined PY_EXE if exist "C:\msys64\mingw64\bin\python.exe" set "PY_EXE=C:\msys64\mingw64\bin\python.exe"
 
 if not defined PY_EXE for %%I in (python.exe) do if not "%%~$PATH:I"=="" set "PY_EXE=%%~$PATH:I"
 if not defined PY_EXE if exist "C:\msys64\mingw64\bin\python.exe" set "PY_EXE=C:\msys64\mingw64\bin\python.exe"
@@ -254,16 +263,29 @@ if "%FRESH%"=="1" (
     )
 )
 
-echo [INFO] Starting AutoHotkey v2 bridge...
-start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
-
-timeout /t 2 /nobreak >nul
-
 set "PY_ARGS="
 if defined WORKSPACE_DIR set "PY_ARGS=%PY_ARGS% --workspace "%WORKSPACE_DIR%""
 if defined MODE set "PY_ARGS=%PY_ARGS% --mode %MODE%"
 if defined WORKFLOW set "PY_ARGS=%PY_ARGS% --workflow %WORKFLOW%"
 if defined SKILL set "PY_ARGS=%PY_ARGS% --skill "%SKILL%""
+
+if "%GUI%"=="1" (
+    echo [INFO] Starting AutoHotkey v2 bridge...
+    start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
+    timeout /t 2 /nobreak >nul
+    echo [INFO] Starting NoKeyAgent GUI...
+    if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"
+    if defined MODE echo [INFO] Mode: %MODE%
+    if defined WORKFLOW echo [INFO] Workflow: %WORKFLOW%
+    if defined SKILL echo [INFO] Skill: %SKILL%
+    start "NoKeyAgent GUI" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --gui%PY_ARGS%"
+    exit /b 0
+)
+
+echo [INFO] Starting AutoHotkey v2 bridge...
+start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
+
+timeout /t 2 /nobreak >nul
 
 echo [INFO] Starting Python orchestrator...
 if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"

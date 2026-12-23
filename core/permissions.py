@@ -113,8 +113,35 @@ def _format_default_preview(tool: str, args: dict[str, Any]) -> PermissionPrevie
     return PermissionPreview(tool=tool, summary=summary, full_detail=summary)
 
 
+def normalize_approval_response(raw_response: Any) -> tuple[str, str]:
+    """Normalize callback return value into (action, reason).
+
+    Supported actions: 'approve_once', 'allow_session', 'deny', 'abort'.
+    Accepts a string, (action, reason) tuple/list, or {'decision': ..., 'reason': ...} dict.
+    """
+    reason = ""
+    if isinstance(raw_response, str):
+        action = raw_response.strip().lower()
+    elif isinstance(raw_response, (tuple, list)):
+        if not raw_response:
+            return "abort", "Empty approval response; aborting cleanly."
+        action = str(raw_response[0]).strip().lower()
+        if len(raw_response) > 1 and raw_response[1] is not None:
+            reason = str(raw_response[1]).strip()
+    elif isinstance(raw_response, dict):
+        action = str(raw_response.get("decision", "")).strip().lower()
+        raw_reason = raw_response.get("reason", "")
+        reason = "" if raw_reason is None else str(raw_reason).strip()
+    else:
+        return "abort", f"Invalid approval response {raw_response!r}; aborting cleanly."
+
+    if action not in ("approve_once", "allow_session", "deny", "abort"):
+        return "abort", f"Unrecognized approval decision {action!r}; aborting cleanly."
+    return action, reason
+
+
 class PermissionGate:
-    """Evaluates tool permission policies and handles fast inline console approvals."""
+    """Evaluates tool permission policies and handles inline console or callback approvals."""
 
     def __init__(
         self,
@@ -123,6 +150,7 @@ class PermissionGate:
         *,
         input_fn: Callable[[str], str] = input,
         output_fn: Callable[[str], Any] = print,
+        on_approval_request: Callable[[PermissionPreview], Any] | None = None,
     ) -> None:
         norm_preset, norm_overrides = parse_permissions_config(
             {"preset": preset, "overrides": overrides or {}}
@@ -132,6 +160,7 @@ class PermissionGate:
         self.session_allow: set[str] = set()
         self._input_fn = input_fn
         self._output_fn = output_fn
+        self._on_approval_request = on_approval_request
 
     @classmethod
     def from_settings(
@@ -141,6 +170,7 @@ class PermissionGate:
         *,
         input_fn: Callable[[str], str] = input,
         output_fn: Callable[[str], Any] = print,
+        on_approval_request: Callable[[PermissionPreview], Any] | None = None,
     ) -> PermissionGate:
         preset, overrides = parse_permissions_config(
             settings.get("permissions"), mode_override=mode_override
@@ -150,6 +180,7 @@ class PermissionGate:
             overrides=overrides,
             input_fn=input_fn,
             output_fn=output_fn,
+            on_approval_request=on_approval_request,
         )
 
     @property
@@ -195,6 +226,27 @@ class PermissionGate:
         return self._prompt_user(shown)
 
     def _prompt_user(self, preview: PermissionPreview) -> PermissionDecision:
+        if self._on_approval_request is not None:
+            try:
+                raw_response = self._on_approval_request(preview)
+            except (EOFError, KeyboardInterrupt):
+                return PermissionDecision("abort", reason="Permission prompt interrupted by user.")
+            except Exception as exc:
+                return PermissionDecision("abort", reason=f"Approval callback error: {exc}")
+            if isinstance(raw_response, PermissionDecision):
+                return raw_response
+            action, reason = normalize_approval_response(raw_response)
+            if action == "approve_once":
+                return PermissionDecision("allow")
+            if action == "allow_session":
+                self.session_allow.add(preview.tool)
+                return PermissionDecision("allow")
+            if action == "deny":
+                return PermissionDecision("deny_user", reason=reason)
+            return PermissionDecision(
+                "abort", reason=reason or "Aborted by user at permission prompt."
+            )
+
         out = self._output_fn
         out("")
         out(f"=== PERMISSION REQUIRED ({self.preset} mode): {preview.tool} ===")

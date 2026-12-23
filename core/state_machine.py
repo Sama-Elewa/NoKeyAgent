@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from datetime import datetime
 from enum import Enum
@@ -9,7 +10,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.history import DEFAULT_MAX_RUNS_KEPT, RunHistory, format_run_summary
-from core.permissions import PermissionGate, parse_permissions_config
+from core.permissions import (
+    PermissionGate,
+    PermissionPreview,
+    normalize_approval_response,
+    parse_permissions_config,
+)
 from core.profiles import load_effective_ahk_config
 from core.sandbox import WorkspaceSandbox
 from core.skills import (
@@ -99,6 +105,7 @@ def _build_read_only_gate(
     base_overrides: dict[str, str],
     input_fn: Callable[[str], str],
     output_fn: Callable[[str], Any],
+    on_approval_request: Callable[[PermissionPreview], Any] | None = None,
 ) -> PermissionGate:
     ro_overrides = dict(base_overrides)
     for tool_name in MUTATING_TOOLS:
@@ -109,6 +116,7 @@ def _build_read_only_gate(
         overrides=ro_overrides,
         input_fn=input_fn,
         output_fn=output_fn,
+        on_approval_request=on_approval_request,
     )
 
 
@@ -192,8 +200,20 @@ class AgentStateMachine:
         output_fn: Callable[[str], Any] | None = None,
         skill: Skill | str | None = None,
         skills_dir: Path | str | None = None,
+        on_status_change: Callable[[str, str, str, int], Any] | None = None,
+        on_approval_request: Callable[[PermissionPreview], Any] | None = None,
+        on_log: Callable[[str, str], Any] | None = None,
+        on_finish: Callable[[dict[str, Any]], Any] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.settings = settings
+        self._on_status_change = on_status_change
+        self._on_log = on_log
+        self._on_finish = on_finish
+        self.stop_event: threading.Event = (
+            stop_event if stop_event is not None else threading.Event()
+        )
+        self._stop_reason = "Stopped by user."
         paths = settings["paths"]
         self.limits = settings["limits"]
         raw_hist = settings.get("history")
@@ -248,12 +268,25 @@ class AgentStateMachine:
         self._skill_permission_note: str = skill_note
         self._input_fn: Callable[[str], str] = io_in
         self._output_fn: Callable[[str], Any] = io_out
+        self._on_approval_request: Callable[[PermissionPreview], Any] | None = (
+            on_approval_request
+            if on_approval_request is not None
+            else (permission_gate._on_approval_request if permission_gate is not None else None)
+        )
 
         if self.workflow in ("ask", "plan"):
             self.permission_gate = _build_read_only_gate(
-                self._target_overrides, self._input_fn, self._output_fn
+                self._target_overrides,
+                self._input_fn,
+                self._output_fn,
+                on_approval_request=self._on_approval_request,
             )
         elif permission_gate is not None and self._target_preset == permission_gate.preset:
+            if (
+                self._on_approval_request is not None
+                and permission_gate._on_approval_request is None
+            ):
+                permission_gate._on_approval_request = self._on_approval_request
             self.permission_gate = permission_gate
         else:
             self.permission_gate = PermissionGate(
@@ -261,6 +294,7 @@ class AgentStateMachine:
                 overrides=self._target_overrides,
                 input_fn=self._input_fn,
                 output_fn=self._output_fn,
+                on_approval_request=self._on_approval_request,
             )
 
         if workspace_override is not None:
@@ -335,6 +369,26 @@ class AgentStateMachine:
 
     # ---------- Logging & persistence ----------
 
+    def request_stop(self, reason: str = "Stopped by user.") -> None:
+        """Signal the state machine to stop cooperatively and exit cleanly."""
+        if reason:
+            self._stop_reason = reason
+        self.stop_event.set()
+
+    def _emit_status(self, message: str = "") -> None:
+        cb = self._on_status_change
+        if cb is None:
+            return
+        try:
+            cb(
+                self.state.value,
+                self.health,
+                message,
+                int(self.session.get("turn", 0)),
+            )
+        except Exception:
+            pass
+
     def log(self, level: str, msg: str) -> None:
         line = f"[{_now_iso()}] [{level}] [{self.state.value}] {msg}"
         print(line, flush=True)
@@ -343,6 +397,11 @@ class AgentStateMachine:
                 f.write(line + "\n")
         except OSError:
             pass
+        if self._on_log is not None:
+            try:
+                self._on_log(level, msg)
+            except Exception:
+                pass
 
     def _load_session(self) -> dict[str, Any]:
         default = {
@@ -434,6 +493,7 @@ class AgentStateMachine:
         self._consecutive_capture_failures = 0
         self.health = "ready"
         self._health_detail = detail
+        self._emit_status(detail)
 
     def _record_capture_failure(
         self, err_msg: str, *, ahk_health: str = "", ahk_detail: str = ""
@@ -491,6 +551,7 @@ class AgentStateMachine:
         }
         atomic_write_json(self.status_path, payload)
         self._save_session()
+        self._emit_status(message)
         return self._last_cmd_id
 
     def _pop_ahk_event(self) -> dict[str, Any] | None:
@@ -529,9 +590,21 @@ class AgentStateMachine:
         self, notify_msg: str, allow_manual: bool = False
     ) -> tuple[dict[str, Any] | None, State | None]:
         """Notify AHK and block until user presses Trigger, optional Manual Capture, Restart, or Quit."""
+        if self.stop_event.is_set():
+            reason = getattr(self, "_stop_reason", "Stopped by user.")
+            self._run_status = "aborted"
+            self._finish_summary = reason
+            self.log("INFO", f"Stop requested while waiting: {reason}")
+            return None, State.EXIT
         self._write_status(command="notify", message=notify_msg, bump_id=True)
         self.log("INFO", notify_msg)
         while True:
+            if self.stop_event.is_set():
+                reason = getattr(self, "_stop_reason", "Stopped by user.")
+                self._run_status = "aborted"
+                self._finish_summary = reason
+                self.log("INFO", f"Stop requested while waiting: {reason}")
+                return None, State.EXIT
             evt = self._pop_ahk_event()
             if evt:
                 override = self._handle_global_event(evt)
@@ -546,10 +619,16 @@ class AgentStateMachine:
                     ignore_msg = f"Ignored Ctrl+Alt+M in '{self.state.value}' state."
                     self.log("WARN", ignore_msg)
                     self._write_status("notify", ignore_msg, bump_id=True)
-            time.sleep(self.poll_sec)
+            self.stop_event.wait(self.poll_sec)
 
     def _send_and_capture(self) -> tuple[bool, str, State | None]:
         """Send ipc/outgoing.txt via AHK and wait for ipc/incoming.json capture or manual_capture event."""
+        if self.stop_event.is_set():
+            reason = getattr(self, "_stop_reason", "Stopped by user.")
+            self._run_status = "aborted"
+            self._finish_summary = reason
+            self.log("INFO", f"Stop requested before send/capture: {reason}")
+            return False, "stopped", State.EXIT
         busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
         cmd_id = self._write_status(
             command="send_and_capture",
@@ -561,6 +640,12 @@ class AgentStateMachine:
         deadline = time.monotonic() + self.capture_timeout_sec
 
         while time.monotonic() < deadline:
+            if self.stop_event.is_set():
+                reason = getattr(self, "_stop_reason", "Stopped by user.")
+                self._run_status = "aborted"
+                self._finish_summary = reason
+                self.log("INFO", f"Stop requested during send/capture: {reason}")
+                return False, "stopped", State.EXIT
             evt = self._pop_ahk_event()
             if evt:
                 override = self._handle_global_event(evt)
@@ -594,7 +679,7 @@ class AgentStateMachine:
                     )
                     return False, err, None
 
-            time.sleep(self.poll_sec)
+            self.stop_event.wait(self.poll_sec)
 
         timeout_msg = f"Timed out after {self.capture_timeout_sec:.0f}s waiting for AHK capture."
         self._record_capture_failure(timeout_msg)
@@ -693,6 +778,7 @@ class AgentStateMachine:
             overrides=self._target_overrides,
             input_fn=self._input_fn,
             output_fn=self._output_fn,
+            on_approval_request=self._on_approval_request,
         )
         self.dispatcher.permission_gate = self.permission_gate
         self.log(
@@ -708,6 +794,98 @@ class AgentStateMachine:
         options: list[str],
         max_turns: int,
     ) -> State:
+        if self._on_approval_request is not None:
+            summary_lines = [
+                f"Plan approval required (target mode: {self._target_preset}).",
+                "Approve to switch workflow from 'plan' to 'do', or Deny with revision notes.",
+            ]
+            if self._target_preset == "read_only":
+                summary_lines.append(
+                    "Note: target mode is 'read_only'; writes/commands remain denied."
+                )
+            detail_parts = [plan_question]
+            if options:
+                detail_parts.append("Options:\n" + "\n".join(f"  - {opt}" for opt in options))
+            preview = PermissionPreview(
+                tool="approve_plan",
+                summary="\n".join(summary_lines),
+                full_detail="\n\n".join(detail_parts),
+            )
+            try:
+                raw_resp = self._on_approval_request(preview)
+            except (EOFError, KeyboardInterrupt):
+                raw_resp = ("abort", "Plan approval interrupted by user.")
+            except Exception as exc:
+                raw_resp = ("abort", f"Plan approval callback error: {exc}")
+            action, feedback_note = normalize_approval_response(raw_resp)
+            if action in ("approve_once", "allow_session"):
+                self._transition_plan_to_do()
+                reply_payload: dict[str, Any] = {
+                    "type": "user_reply",
+                    "turn": int(self.session.get("turn", 0)),
+                    "workflow": "do",
+                    "permission_mode": self.permission_gate.preset,
+                    "plan_approved": True,
+                    "completed_results": completed_results,
+                    "question": plan_question,
+                    "options": options,
+                    "answer": (
+                        f"Plan approved. Workflow transitioned from 'plan' to 'do' "
+                        f"(permission mode: '{self.permission_gate.preset}'). Proceed with execution."
+                    ),
+                }
+                success_log = (
+                    f"Plan approved; continuing in 'do' workflow ({self.permission_gate.preset}) -> process."
+                )
+            elif action == "deny":
+                feedback = feedback_note or (
+                    "Plan declined. Please revise the plan and re-submit via ask_user."
+                )
+                self.log("INFO", "Plan feedback received; staying in 'plan' workflow (read_only).")
+                reply_payload = {
+                    "type": "user_reply",
+                    "turn": int(self.session.get("turn", 0)),
+                    "workflow": "plan",
+                    "permission_mode": self.permission_gate.preset,
+                    "plan_approved": False,
+                    "completed_results": completed_results,
+                    "question": plan_question,
+                    "options": options,
+                    "answer": feedback,
+                }
+                success_log = "Plan feedback sent; staying in 'plan' workflow -> process."
+            else:
+                reason = feedback_note or "Plan aborted by user."
+                self.log("INFO", f"Plan aborted by user: {reason}")
+                self._run_status = "aborted"
+                self._finish_summary = reason
+                atomic_write_text(self.outgoing_path, "")
+                self._reset_errors()
+                self._last_block_reason = ""
+                return State.EXIT
+
+            self._reset_errors()
+            self._last_block_reason = ""
+            if int(self.session.get("turn", 0)) >= max_turns:
+                msg = f"Reached max_turns ({max_turns}) at plan approval. Inspect outputs before continuing."
+                self._last_block_reason = msg
+                self.log("WARN", msg)
+                reply_payload["notes"] = msg
+                atomic_write_json(self.outgoing_path, reply_payload)
+                return State.BLOCKED_SUSPENDED
+            self.session["turn"] = int(self.session.get("turn", 0)) + 1
+            atomic_write_json(self.outgoing_path, reply_payload)
+            self._save_session()
+            ok, send_err, override = self._send_and_capture()
+            if override is not None:
+                return override
+            if not ok:
+                self._last_block_reason = send_err
+                self.log("ERROR", f"Send/capture failed after plan response: {send_err}")
+                return State.BLOCKED_SUSPENDED
+            self.log("INFO", success_log)
+            return State.PROCESS
+
         out = self._output_fn
         out("")
         out("=" * 60)
@@ -889,9 +1067,18 @@ class AgentStateMachine:
         for warn in self._profile_warnings:
             self.log("WARN", warn)
         self.log("INFO", f"first_run={self.session['first_run']} | trigger hotkey in bridge.ahk")
+        self._emit_status("Orchestrator started")
 
         while True:
+            if self.state != State.EXIT and self.stop_event.is_set():
+                reason = getattr(self, "_stop_reason", "Stopped by user.")
+                self._run_status = "aborted"
+                self._finish_summary = reason
+                self.log("INFO", f"Stop requested: {reason}")
+                self.state = State.EXIT
+
             self._save_session()
+            prev_state = self.state
 
             if self.state == State.ENTER:
                 self.state = self._do_enter()
@@ -908,6 +1095,9 @@ class AgentStateMachine:
             elif self.state == State.EXIT:
                 self._do_exit()
                 break
+
+            if self.state != prev_state:
+                self._emit_status("")
 
     def _do_enter(self) -> State:
         evt, override = self._wait_for_trigger(
@@ -1265,3 +1455,8 @@ class AgentStateMachine:
         self._write_status(command=cmd, message=f"EXIT: {summary}", bump_id=True)
         self.log("INFO", f"Done. {summary}")
         self.log("INFO", "Note: Delete state\\session.json (or set first_run=true) when starting a brand-new chat.")
+        if self._on_finish is not None:
+            try:
+                self._on_finish(dict(run_summary))
+            except Exception:
+                pass

@@ -128,6 +128,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     history_group = parser.add_mutually_exclusive_group()
     history_group.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the lightweight tkinter desktop control window.",
+    )
+    history_group.add_argument(
         "--doctor",
         action="store_true",
         help="Run local environment, config, profile, calibration, and IPC diagnostics and exit.",
@@ -254,6 +259,22 @@ def main(argv: list[str] | None = None) -> int:
     workflow_override = (
         args.workflow if getattr(args, "_workflow_explicit", False) else None
     )
+
+    if args.gui:
+        try:
+            from core.gui import launch_gui
+        except ImportError as exc:
+            print(f"ERROR: Could not load GUI (tkinter required): {exc}", file=sys.stderr)
+            return 1
+        return launch_gui(
+            settings,
+            repo_root=BASE_DIR,
+            workspace_override=args.workspace,
+            mode_override=args.mode,
+            workflow_override=workflow_override,
+            skill_name=selected_skill.name if selected_skill is not None else None,
+        )
+
     try:
         machine = AgentStateMachine(
             settings,
