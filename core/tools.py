@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import difflib
 import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.permissions import PermissionGate, PermissionPreview
 from core.sandbox import SandboxError, WorkspaceSandbox
 from core.sanitizer import (
     atomic_write_text,
@@ -43,9 +45,10 @@ def _kill_process_tree(pid: int) -> None:
 @dataclass
 class BatchOutcome:
     results: list[dict[str, Any]]
-    control: str | None = None  # "ask_user" | "finish" | None
+    control: str | None = None  # "ask_user" | "finish" | "abort" | None
     control_payload: dict[str, Any] | None = None
     had_sandbox_error: bool = False
+    had_denial: bool = False
     error_signature: str | None = None
 
 
@@ -93,14 +96,166 @@ def validate_response_payload(payload: Any, max_calls: int) -> tuple[list[dict[s
 
 
 class ToolDispatcher:
-    def __init__(self, sandbox: WorkspaceSandbox, limits: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        sandbox: WorkspaceSandbox,
+        limits: dict[str, Any],
+        permission_gate: PermissionGate | None = None,
+    ) -> None:
         self.sandbox = sandbox
         self.limits = limits
+        self.permission_gate = permission_gate
+
+    def _build_permission_preview(
+        self, tool: str, args: dict[str, Any]
+    ) -> tuple[PermissionPreview | None, dict[str, Any] | None]:
+        """Validate tool args and build preview before prompting. Returns (preview, immediate_error)."""
+        if tool == "write_file":
+            rel_path = args.get("path")
+            content = args.get("content")
+            if not isinstance(rel_path, str):
+                raise ValueError("'path' must be a string.")
+            if not isinstance(content, str):
+                raise ValueError("'content' must be a string.")
+            target = self.sandbox.resolve_path(rel_path, must_exist=False)
+            if target == self.sandbox.root:
+                raise SandboxError("Cannot overwrite workspace root directory.")
+            if target.exists() and target.is_dir():
+                return None, {"error": f"Path is a directory: {rel_path}"}
+
+            clean = strip_bom_and_invisible(content)
+            rel_posix = self.sandbox.relative_posix(target)
+            new_lines = len(clean.split("\n"))
+            new_bytes = len(clean.encode("utf-8"))
+            if target.exists():
+                try:
+                    old_lines = len(safe_read_text(target).split("\n"))
+                    action_label = f"OVERWRITE existing file (was {old_lines} lines)"
+                except OSError:
+                    action_label = "OVERWRITE existing file"
+            else:
+                action_label = "CREATE new file"
+
+            summary = (
+                f"Action:  {action_label}\n"
+                f"Path:    {rel_posix}\n"
+                f"Lines:   {new_lines} ({new_bytes} bytes)\n"
+                "Hint:    Enter [v] to view full content."
+            )
+            full_detail = (
+                f"Action: {action_label} | Path: {rel_posix} | Lines: {new_lines}\n"
+                + "-" * 40
+                + "\n"
+                + clean
+            )
+            return PermissionPreview(tool=tool, summary=summary, full_detail=full_detail), None
+
+        if tool == "replace_in_file":
+            rel_path = args.get("path")
+            search = args.get("search")
+            replace = args.get("replace")
+            if not isinstance(rel_path, str):
+                raise ValueError("'path' must be a string.")
+            if not isinstance(search, str) or not search:
+                raise ValueError("'search' must be a non-empty string.")
+            if not isinstance(replace, str):
+                raise ValueError("'replace' must be a string.")
+            target = self.sandbox.resolve_path(rel_path, must_exist=True)
+            if target.is_dir():
+                return None, {"error": f"Path is a directory: {rel_path}"}
+
+            original = safe_read_text(target)
+            search_clean = strip_bom_and_invisible(search)
+            replace_clean = strip_bom_and_invisible(replace)
+            matches = original.count(search_clean)
+            if matches == 0:
+                return None, {
+                    "error": "Search snippet not found (0 matches). Use read_file to verify exact text."
+                }
+            if matches > 1:
+                return None, {
+                    "error": f"Search snippet matched {matches} times (must match exactly once). Add more context."
+                }
+
+            updated = original.replace(search_clean, replace_clean, 1)
+            rel_posix = self.sandbox.relative_posix(target)
+            diff_lines = list(
+                difflib.unified_diff(
+                    original.splitlines(keepends=True),
+                    updated.splitlines(keepends=True),
+                    fromfile=f"a/{rel_posix}",
+                    tofile=f"b/{rel_posix}",
+                    n=3,
+                )
+            )
+            diff_text = "".join(diff_lines) if diff_lines else "(no line differences)"
+            diff_text = diff_text.rstrip("\n")
+            all_diff_lines = diff_text.split("\n")
+            max_preview_lines = 40
+            if len(all_diff_lines) > max_preview_lines:
+                extra = len(all_diff_lines) - max_preview_lines
+                shown_diff = (
+                    "\n".join(all_diff_lines[:max_preview_lines])
+                    + f"\n... (+{extra} more diff line(s); enter [v] to view full diff)"
+                )
+            else:
+                shown_diff = diff_text
+
+            lines_before = len(original.split("\n"))
+            lines_after = len(updated.split("\n"))
+            summary = (
+                f"Path:  {rel_posix} ({lines_before} -> {lines_after} lines)\n"
+                f"{shown_diff}"
+            )
+            full_detail = (
+                f"Path: {rel_posix} ({lines_before} -> {lines_after} lines)\n"
+                + diff_text
+            )
+            return PermissionPreview(tool=tool, summary=summary, full_detail=full_detail), None
+
+        if tool == "run_command":
+            cmd = args.get("cmd")
+            if not isinstance(cmd, str) or not cmd.strip():
+                raise ValueError("'cmd' must be a non-empty string.")
+            cmd_clean = strip_bom_and_invisible(cmd).strip()
+            shell = args.get("shell", "cmd")
+            if shell not in ("cmd", "powershell"):
+                raise ValueError("'shell' must be 'cmd' or 'powershell'.")
+            default_t = int(self.limits.get("default_command_timeout_sec", 30))
+            max_t = int(self.limits.get("max_command_timeout_sec", 120))
+            timeout = args.get("timeout", default_t)
+            if not isinstance(timeout, int) or isinstance(timeout, bool):
+                raise ValueError("'timeout' must be an integer.")
+            timeout = max(1, min(timeout, max_t))
+
+            cmd_lines = cmd_clean.split("\n")
+            if len(cmd_lines) > 10 or len(cmd_clean) > 500:
+                cmd_preview = cmd_clean[:500] + "\n... (truncated; enter [v] to view full command)"
+            else:
+                cmd_preview = cmd_clean
+            summary = (
+                f"Shell:   {shell}\n"
+                f"CWD:     {self.sandbox.root}\n"
+                f"Timeout: {timeout}s\n"
+                f"Command: {cmd_preview}"
+            )
+            full_detail = (
+                f"Shell:   {shell}\n"
+                f"CWD:     {self.sandbox.root}\n"
+                f"Timeout: {timeout}s\n"
+                f"Command:\n{cmd_clean}"
+            )
+            return PermissionPreview(tool=tool, summary=summary, full_detail=full_detail), None
+
+        return None, None
 
     def execute_batch(self, calls: list[dict[str, Any]]) -> BatchOutcome:
         results: list[dict[str, Any]] = []
         error_parts: list[str] = []
         had_sandbox_error = False
+        had_denial = False
+        gate = self.permission_gate
+        check_permissions = gate is not None and not gate.is_passthrough
 
         for call in calls:
             call_id = call["id"]
@@ -127,6 +282,7 @@ class ToolDispatcher:
                         control="ask_user",
                         control_payload={"question": clean_q, "options": clean_opts},
                         had_sandbox_error=had_sandbox_error,
+                        had_denial=had_denial,
                     )
 
                 if tool == "finish":
@@ -142,7 +298,86 @@ class ToolDispatcher:
                         control="finish",
                         control_payload={"summary": clean_summary},
                         had_sandbox_error=had_sandbox_error,
+                        had_denial=had_denial,
                     )
+
+                if check_permissions:
+                    assert gate is not None
+                    policy = gate.policy_for(tool)
+                    if policy == "deny":
+                        decision = gate.check_and_prompt(tool, args)
+                        had_denial = True
+                        results.append(
+                            {
+                                "id": call_id,
+                                "tool": tool,
+                                "ok": False,
+                                "denied_by_policy": True,
+                                "error": decision.reason,
+                                "data": {
+                                    "denied_by_policy": True,
+                                    "mode": gate.preset,
+                                    "reason": decision.reason,
+                                },
+                            }
+                        )
+                        continue
+                    if policy == "ask":
+                        preview, imm_err = self._build_permission_preview(tool, args)
+                        if imm_err is not None:
+                            err_msg = str(imm_err.get("error", "failed"))
+                            error_parts.append(f"{tool}:{err_msg[:160]}")
+                            results.append(
+                                {
+                                    "id": call_id,
+                                    "tool": tool,
+                                    "ok": False,
+                                    "data": imm_err,
+                                    "error": err_msg,
+                                }
+                            )
+                            continue
+                        decision = gate.check_and_prompt(tool, args, preview=preview)
+                        if decision.decision == "abort":
+                            reason = decision.reason or "Aborted by user at permission prompt."
+                            results.append(
+                                {
+                                    "id": call_id,
+                                    "tool": tool,
+                                    "ok": False,
+                                    "denied_by_user": True,
+                                    "aborted_by_user": True,
+                                    "error": reason,
+                                }
+                            )
+                            return BatchOutcome(
+                                results=results,
+                                control="abort",
+                                control_payload={"reason": reason},
+                                had_sandbox_error=had_sandbox_error,
+                                had_denial=True,
+                            )
+                        if decision.decision == "deny_user":
+                            had_denial = True
+                            err_msg = (
+                                f"Denied by user: {decision.reason}"
+                                if decision.reason
+                                else "Denied by user."
+                            )
+                            results.append(
+                                {
+                                    "id": call_id,
+                                    "tool": tool,
+                                    "ok": False,
+                                    "denied_by_user": True,
+                                    "error": err_msg,
+                                    "data": {
+                                        "denied_by_user": True,
+                                        "reason": decision.reason,
+                                    },
+                                }
+                            )
+                            continue
 
                 handler = getattr(self, f"_tool_{tool}")
                 data, ok = handler(args)
@@ -179,6 +414,7 @@ class ToolDispatcher:
             control=None,
             control_payload=None,
             had_sandbox_error=had_sandbox_error,
+            had_denial=had_denial,
             error_signature=sig,
         )
 

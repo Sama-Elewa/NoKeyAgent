@@ -9,6 +9,7 @@ set "SESSION_FILE=%AGENT_DIR%\state\session.json"
 
 set "FRESH=0"
 set "WORKSPACE_DIR="
+set "MODE="
 
 :parse_args
 if "%~1"=="" goto args_done
@@ -24,31 +25,63 @@ if /i "%~1"=="--workspace" (
     shift
     goto parse_args
 )
+if /i "%~1"=="--mode" (
+    if "%~2"=="" goto err_missing_mode
+    set "MODE=%~2"
+    shift
+    shift
+    goto parse_args
+)
 echo [ERROR] Unknown argument: "%~1"
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"]
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
 pause
 exit /b 1
 
 :err_missing_ws
 echo [ERROR] Missing path after --workspace.
-echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"]
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
+pause
+exit /b 1
+
+:err_missing_mode
+echo [ERROR] Missing value after --mode.
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
 pause
 exit /b 1
 
 :args_done
-if not defined WORKSPACE_DIR goto workspace_ready
+if not defined WORKSPACE_DIR goto mode_check
 if not exist "%WORKSPACE_DIR%\" goto workspace_missing
-if not "%WORKSPACE_DIR:~-1%"=="\" goto workspace_ready
+if not "%WORKSPACE_DIR:~-1%"=="\" goto mode_check
 if "%WORKSPACE_DIR:~-2%"==":\" set "WORKSPACE_DIR=%WORKSPACE_DIR%."
 if not "%WORKSPACE_DIR:~-1%"=="." set "WORKSPACE_DIR=%WORKSPACE_DIR:~0,-1%"
-goto workspace_ready
+goto mode_check
 
 :workspace_missing
 echo [ERROR] Workspace folder does not exist: "%WORKSPACE_DIR%"
 pause
 exit /b 1
 
-:workspace_ready
+:mode_check
+if not defined MODE goto args_ready
+if /i "%MODE%"=="auto" (
+    set "MODE=auto"
+    goto args_ready
+)
+if /i "%MODE%"=="guarded" (
+    set "MODE=guarded"
+    goto args_ready
+)
+if /i "%MODE%"=="read_only" (
+    set "MODE=read_only"
+    goto args_ready
+)
+echo [ERROR] Invalid --mode value: "%MODE%" (expected auto, guarded, or read_only)
+echo Usage: launch_agent.bat [--fresh] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only]
+pause
+exit /b 1
+
+:args_ready
 set "AHK_EXE="
 set "PY_EXE="
 if exist "%AGENT_DIR%\local_paths.bat" call "%AGENT_DIR%\local_paths.bat"
@@ -138,12 +171,24 @@ start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
 
 timeout /t 2 /nobreak >nul
 
-if defined WORKSPACE_DIR goto start_py_workspace
+if defined WORKSPACE_DIR goto launch_check_mode
+if defined MODE goto launch_mode_only
 echo [INFO] Starting Python orchestrator...
 start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%""
 exit /b 0
 
-:start_py_workspace
+:launch_mode_only
+echo [INFO] Starting Python orchestrator in mode: %MODE%
+start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --mode %MODE%"
+exit /b 0
+
+:launch_check_mode
+if defined MODE goto launch_ws_and_mode
 echo [INFO] Starting Python orchestrator with workspace: "%WORKSPACE_DIR%"
 start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --workspace "%WORKSPACE_DIR%""
+exit /b 0
+
+:launch_ws_and_mode
+echo [INFO] Starting Python orchestrator with workspace: "%WORKSPACE_DIR%" (mode: %MODE%)
+start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --workspace "%WORKSPACE_DIR%" --mode %MODE%"
 exit /b 0

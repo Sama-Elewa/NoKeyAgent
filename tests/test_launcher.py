@@ -24,7 +24,7 @@ class TestLaunchAgentBat(unittest.TestCase):
             "setlocal EnableExtensions\r\n"
             "set \"AGENT_DIR=%~dp0\"\r\n"
             + section.replace("\r\n", "\n").replace("\n", "\r\n")
-            + "echo RESULT FRESH=%FRESH% WS=\"%WORKSPACE_DIR%\"\r\n"
+            + "echo RESULT FRESH=%FRESH% WS=\"%WORKSPACE_DIR%\" MODE=%MODE%\r\n"
             + "exit /b 0\r\n"
         )
 
@@ -59,14 +59,28 @@ class TestLaunchAgentBat(unittest.TestCase):
                 )
 
             cases = [
-                ([], 0, 'RESULT FRESH=0 WS=""'),
-                (["--fresh"], 0, 'RESULT FRESH=1 WS=""'),
-                (["--workspace", str(target)], 0, f'RESULT FRESH=0 WS="{target}"'),
-                (["--fresh", "--workspace", str(target)], 0, f'RESULT FRESH=1 WS="{target}"'),
-                (["--workspace", str(target), "--fresh"], 0, f'RESULT FRESH=1 WS="{target}"'),
-                (["--workspace", "my proj"], 0, f'RESULT FRESH=0 WS="{target}"'),
-                (["--workspace", f"{target}\\"], 0, f'RESULT FRESH=0 WS="{target}"'),
+                ([], 0, 'RESULT FRESH=0 WS="" MODE='),
+                (["--fresh"], 0, 'RESULT FRESH=1 WS="" MODE='),
+                (["--workspace", str(target)], 0, f'RESULT FRESH=0 WS="{target}" MODE='),
+                (["--fresh", "--workspace", str(target)], 0, f'RESULT FRESH=1 WS="{target}" MODE='),
+                (["--workspace", str(target), "--fresh"], 0, f'RESULT FRESH=1 WS="{target}" MODE='),
+                (["--workspace", "my proj"], 0, f'RESULT FRESH=0 WS="{target}" MODE='),
+                (["--workspace", f"{target}\\"], 0, f'RESULT FRESH=0 WS="{target}" MODE='),
+                (["--mode", "guarded"], 0, 'RESULT FRESH=0 WS="" MODE=guarded'),
+                (["--mode", "READ_ONLY"], 0, 'RESULT FRESH=0 WS="" MODE=read_only'),
+                (
+                    ["--mode", "AUTO", "--workspace", str(target), "--fresh"],
+                    0,
+                    f'RESULT FRESH=1 WS="{target}" MODE=auto',
+                ),
+                (
+                    ["--fresh", "--mode", "guarded", "--workspace", str(target)],
+                    0,
+                    f'RESULT FRESH=1 WS="{target}" MODE=guarded',
+                ),
                 (["--workspace"], 1, "Missing path after --workspace"),
+                (["--mode"], 1, "Missing value after --mode"),
+                (["--mode", "yolo"], 1, "Invalid --mode value"),
                 (["--workspace", str(base / "missing_dir")], 1, "Workspace folder does not exist"),
                 (["--bogus"], 1, "Unknown argument"),
             ]

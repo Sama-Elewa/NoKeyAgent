@@ -23,6 +23,10 @@
     "keyword_regex": "(?i)(error|exception|failed|bug|todo|task|untitled|blender|vscode|cmd|powershell)",
     "capture_selection": false
   },
+  "permissions": {
+    "preset": "auto",
+    "overrides": {}
+  },
   "orchestrator": {
     "poll_interval_ms": 250,
     "capture_timeout_sec": 240,

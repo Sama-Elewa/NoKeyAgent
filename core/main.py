@@ -8,6 +8,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from core.permissions import VALID_PRESETS
 from core.sanitizer import safe_read_json
 from core.state_machine import AgentStateMachine
 
@@ -23,6 +24,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Use an existing directory on disk as the sandboxed workspace root "
             "instead of the default workspace/ directory."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=VALID_PRESETS,
+        default=None,
+        help=(
+            "Permission preset for this run: auto (no prompts), guarded "
+            "(prompt before writes/commands), or read_only (deny writes/commands). "
+            "Overrides permissions.preset in config/settings.json."
         ),
     )
     return parser
@@ -47,7 +58,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        machine = AgentStateMachine(settings, workspace_override=args.workspace)
+        machine = AgentStateMachine(
+            settings,
+            workspace_override=args.workspace,
+            mode_override=args.mode,
+        )
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

@@ -26,6 +26,7 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 |-- core/
 |   |-- __init__.py
 |   |-- main.py                  # Orchestrator entry point
+|   |-- permissions.py           # Permission presets, overrides & inline console approvals
 |   |-- sandbox.py               # WorkspaceSandbox path enforcement
 |   |-- sanitizer.py             # BOM/invisible stripping, JSON extraction, atomic I/O
 |   |-- state_machine.py         # 7-state execution loop & IPC handshake
@@ -88,6 +89,12 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
   ```bat
   launch_agent.bat --fresh
   ```
+- **Target an external project folder and/or choose a permission mode** (flags work in any order):
+  ```bat
+  launch_agent.bat --fresh --workspace "D:\Projects\my_app" --mode guarded
+  launch_agent.bat --mode read_only --workspace "D:\Projects\my_app"
+  ```
+  Recommended for everyday/shared use: **`guarded`** (auto-allows reads, prompts before edits and commands).
 
 You can also start the two processes manually from the repository root:
 
@@ -208,6 +215,23 @@ All paths default to relative values resolved against the repository root (`"."`
   }
 }
 ```
+
+### Permissions & Inline Approvals (`permissions`)
+
+`config\settings.json` supports a `permissions` block (overridable per run with `--mode auto|guarded|read_only`):
+
+```json
+"permissions": {
+  "preset": "auto",
+  "overrides": {}
+}
+```
+
+- **`auto` (default, matches v0.1 behavior):** Allows all tools inside the workspace with zero prompts.
+- **`guarded` (recommended preset):** Auto-allows `list_dir` and `read_file`; prompts inline in the console before `write_file` (path, new vs overwrite, line count), `replace_in_file` (path and unified diff), and `run_command` (command, shell, cwd, timeout).
+- **`read_only`:** Auto-allows `list_dir` and `read_file`; denies `write_file`, `replace_in_file`, and `run_command` without crashing or tripping the error circuit breaker.
+- **Per-tool `overrides`:** Optional map of tool name (`list_dir`, `read_file`, `write_file`, `replace_in_file`, `run_command`) to `"allow"`, `"ask"`, or `"deny"`.
+- **Approval prompt keys:** `[y]` approve once, `[a]` allow this tool for the current session, `[n]` deny (optional one-line reason sent back to the model), `[v]` view full preview/diff, `[q]` abort cleanly to `exit`. User and policy denials do **not** count toward `max_consecutive_errors`.
 
 Other top-level sections:
 

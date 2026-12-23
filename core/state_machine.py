@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from core.permissions import PermissionGate
 from core.sandbox import WorkspaceSandbox
 from core.sanitizer import (
     atomic_write_json,
@@ -104,6 +105,8 @@ class AgentStateMachine:
         self,
         settings: dict[str, Any],
         workspace_override: Path | str | None = None,
+        mode_override: str | None = None,
+        permission_gate: PermissionGate | None = None,
     ) -> None:
         self.settings = settings
         paths = settings["paths"]
@@ -118,6 +121,13 @@ class AgentStateMachine:
         def resolve_path(value: str) -> Path:
             p = Path(value)
             return p if p.is_absolute() else (base_dir / p).resolve()
+
+        if permission_gate is not None:
+            self.permission_gate = permission_gate
+        else:
+            self.permission_gate = PermissionGate.from_settings(
+                settings, mode_override=mode_override
+            )
 
         if workspace_override is not None:
             workspace_root = validate_workspace_path(
@@ -145,7 +155,9 @@ class AgentStateMachine:
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
 
         self.sandbox = WorkspaceSandbox(workspace_root)
-        self.dispatcher = ToolDispatcher(self.sandbox, self.limits)
+        self.dispatcher = ToolDispatcher(
+            self.sandbox, self.limits, permission_gate=self.permission_gate
+        )
 
         self.poll_sec = max(0.05, float(self.orch.get("poll_interval_ms", 250)) / 1000.0)
         self.capture_timeout_sec = float(self.orch.get("capture_timeout_sec", 240))
@@ -393,6 +405,12 @@ class AgentStateMachine:
 
     def run(self) -> None:
         self.log("INFO", f"Agent orchestrator started. Workspace root: {self.sandbox.root}")
+        overrides_note = (
+            f" | overrides={self.permission_gate.overrides}"
+            if self.permission_gate.overrides
+            else ""
+        )
+        self.log("INFO", f"Permission mode: {self.permission_gate.preset}{overrides_note}")
         self.log("INFO", f"first_run={self.session['first_run']} | trigger hotkey in bridge.ahk")
 
         while True:
@@ -550,7 +568,28 @@ class AgentStateMachine:
         outcome = self.dispatcher.execute_batch(calls)
 
         for r in outcome.results:
-            self.log("INFO", f"  [{r['id']}] {r['tool']} -> ok={r['ok']}")
+            if r.get("aborted_by_user"):
+                status_note = " (aborted_by_user)"
+            elif r.get("denied_by_user"):
+                status_note = " (denied_by_user)"
+            elif r.get("denied_by_policy"):
+                status_note = " (denied_by_policy)"
+            else:
+                status_note = ""
+            self.log("INFO", f"  [{r['id']}] {r['tool']} -> ok={r['ok']}{status_note}")
+
+        if outcome.control == "abort":
+            reason = (
+                outcome.control_payload.get("reason", "Aborted by user at permission prompt.")
+                if outcome.control_payload
+                else "Aborted by user at permission prompt."
+            )
+            self.log("INFO", f"Run aborted cleanly: {reason}")
+            self._finish_summary = reason
+            atomic_write_text(self.outgoing_path, "")
+            self._reset_errors()
+            self._last_block_reason = ""
+            return State.EXIT
 
         if outcome.control == "ask_user":
             assert outcome.control_payload is not None
@@ -578,7 +617,7 @@ class AgentStateMachine:
             self._last_block_reason = ""
             return State.EXIT
 
-        # Error / circuit breaker tracking
+        # Error / circuit breaker tracking (user/policy denials do not count)
         if outcome.error_signature:
             sig = "sandbox_violation" if outcome.had_sandbox_error else outcome.error_signature
             count = self._record_error(sig, force_increment=outcome.had_sandbox_error)
@@ -593,6 +632,8 @@ class AgentStateMachine:
                     ),
                 )
                 return State.BLOCKED_SUSPENDED
+        elif outcome.had_denial:
+            self.log("INFO", "Permission denial(s) not counted toward consecutive error limit.")
         else:
             self._reset_errors()
 
