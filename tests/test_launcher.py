@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -39,6 +40,49 @@ class TestLaunchAgentBat(unittest.TestCase):
     def test_no_hardcoded_g_drive(self) -> None:
         text = BAT_PATH.read_text(encoding="ascii")
         self.assertIsNone(DRIVE_G_RE.search(text))
+
+    def test_runner_wires_owner_pid_and_bridge_checks_heartbeat(self) -> None:
+        bat = BAT_PATH.read_text(encoding="ascii")
+        runner = (REPO_ROOT / "ahk_python_runner.ps1").read_text(encoding="utf-8")
+        bridge = (REPO_ROOT / "ahk" / "bridge.ahk").read_text(encoding="utf-8")
+        self.assertNotIn("-PyArgsRaw", bat)
+        for flag in ("-Gui", "-Workspace", "-Mode", "-Workflow", "-Skill"):
+            self.assertIn(flag, bat)
+        self.assertIn("--owner-pid=", runner)
+        self.assertIn("OrdinalIgnoreCase", runner)
+        self.assertIn("orchestrator.heartbeat", runner)
+        self.assertIn("orchestrator.heartbeat", bridge)
+        self.assertIn("WatchOwnerPythonProcess", bridge)
+        self.assertIn("g_StartTick", bridge)
+
+    def test_runner_powershell_syntax_and_quoting(self) -> None:
+        ps_exe = shutil.which("powershell")
+        if not ps_exe:
+            self.skipTest("powershell not available")
+        runner_path = REPO_ROOT / "ahk_python_runner.ps1"
+        parse_cmd = (
+            "$e=$null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{runner_path}',[ref]$null,[ref]$e); "
+            "if($e){$e | ForEach-Object { $_.ToString() }; exit 1}"
+        )
+        parsed = subprocess.run([ps_exe, "-NoProfile", "-Command", parse_cmd], capture_output=True, text=True, timeout=15)
+        self.assertEqual(parsed.returncode, 0, msg=parsed.stdout + parsed.stderr)
+
+        runner_text = runner_path.read_text(encoding="utf-8")
+        m = re.search(r"function Format-WinArg\([^\n]*\)\s*\{.*?\n\}", runner_text, re.DOTALL)
+        self.assertIsNotNone(m)
+        quote_check = (
+            m.group(0)
+            + "\n"
+            + "if ((Format-WinArg 'plain') -ne 'plain') { exit 10 }\n"
+            + "if ((Format-WinArg 'C:\\my proj\\dir') -ne '\"C:\\my proj\\dir\"') { exit 11 }\n"
+            + "if ((Format-WinArg 'C:\\my proj\\dir\\') -ne '\"C:\\my proj\\dir\\\\\"') { exit 12 }\n"
+            + "if ((Format-WinArg 'a\"b') -ne '\"a\\\"b\"') { exit 13 }\n"
+            + "Write-Output 'OK'"
+        )
+        proc = subprocess.run([ps_exe, "-NoProfile", "-Command", quote_check], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertIn("OK", proc.stdout)
 
     def test_flags_parsed_in_either_order_and_errors_caught(self) -> None:
         harness = self._extract_arg_parser()

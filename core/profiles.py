@@ -61,7 +61,7 @@ DEFAULT_AHK_CONFIG: dict[str, Any] = {
     "paste_settle_ms": 150,
     "click_settle_ms": 120,
     "needs_attention_failures": 2,
-    "quit_ahk_on_finish": False,
+    "quit_ahk_on_finish": True,
 }
 
 

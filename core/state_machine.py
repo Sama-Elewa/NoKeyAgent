@@ -1134,7 +1134,25 @@ class AgentStateMachine:
             if self.state != prev_state:
                 self._emit_status("")
 
+    def _trim_log_file_if_needed(self, max_lines: int = 2000, keep_lines: int = 1000) -> None:
+        if not self.log_file.exists():
+            return
+        try:
+            raw = self.log_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        lines = raw.splitlines(keepends=True)
+        if len(lines) <= max_lines:
+            return
+        kept = lines[-keep_lines:] if keep_lines > 0 else []
+        try:
+            atomic_write_text(self.log_file, "".join(kept))
+            self.log("INFO", f"Trimmed {len(lines) - len(kept)} oldest lines from agent log (kept {len(kept)}).")
+        except OSError as exc:
+            self.log("WARN", f"Could not trim agent log: {exc}")
+
     def _do_enter(self) -> State:
+        self._trim_log_file_if_needed()
         evt, override = self._wait_for_trigger(
             "ENTER: Focus target window + Ctrl+Alt+S, or copy a reply + Ctrl+Alt+M to jump straight to process.",
             allow_manual=True,

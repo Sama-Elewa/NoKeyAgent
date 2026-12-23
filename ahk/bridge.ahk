@@ -1,4 +1,59 @@
 #Requires AutoHotkey v2.0
+
+g_PythonPid := 0
+for _, arg in A_Args {
+    if RegExMatch(arg, "^--owner-pid=(\d+)$", &m) {
+        g_PythonPid := Integer(m[1])
+    }
+}
+g_AgentRoot := RegExReplace(A_ScriptDir, "\\ahk$", "")
+g_HeartbeatFile := g_AgentRoot . "\state\orchestrator.heartbeat"
+g_StartTick := A_TickCount
+SetTimer(WatchOwnerPythonProcess, 1500)
+
+WatchOwnerPythonProcess() {
+    global g_PythonPid, g_HeartbeatFile, g_StartTick
+    if (g_PythonPid > 0) {
+        if !ProcessExist(g_PythonPid) {
+            ExitApp()
+        }
+        try {
+            proc := ComObjGet("winmgmts:").ExecQuery("SELECT CommandLine FROM Win32_Process WHERE ProcessId = " . g_PythonPid)
+            found := false
+            for p in proc {
+                found := true
+                cmd := p.CommandLine ? p.CommandLine : ""
+                if (cmd != "" && !InStr(cmd, "main.py")) {
+                    ExitApp()
+                }
+            }
+            if (!found && !ProcessExist(g_PythonPid)) {
+                ExitApp()
+            }
+        } catch {
+            ; Ignore transient WMI errors; rely on ProcessExist and heartbeat checks.
+        }
+    }
+    if ((A_TickCount - g_StartTick) > 10000 && FileExist(g_HeartbeatFile)) {
+        try {
+            rawTs := Trim(FileRead(g_HeartbeatFile, "UTF-8"))
+            hbEpoch := Float(rawTs)
+            nowEpoch := DateDiff(A_NowUTC, "19700101000000", "Seconds")
+            if ((nowEpoch - hbEpoch) > 8) {
+                ExitApp()
+            }
+        } catch {
+            try {
+                ageSec := DateDiff(A_Now, FileGetTime(g_HeartbeatFile, "M"), "Seconds")
+                if (ageSec > 8) {
+                    ExitApp()
+                }
+            } catch {
+                ; File may have been replaced or unlinked concurrently.
+            }
+        }
+    }
+}
 #SingleInstance Force
 #UseHook
 

@@ -263,34 +263,21 @@ if "%FRESH%"=="1" (
     )
 )
 
-set "PY_ARGS="
-if defined WORKSPACE_DIR set "PY_ARGS=%PY_ARGS% --workspace "%WORKSPACE_DIR%""
-if defined MODE set "PY_ARGS=%PY_ARGS% --mode %MODE%"
-if defined WORKFLOW set "PY_ARGS=%PY_ARGS% --workflow %WORKFLOW%"
-if defined SKILL set "PY_ARGS=%PY_ARGS% --skill "%SKILL%""
+set "WIN_TITLE=Agent Orchestrator"
+if "%GUI%"=="1" set "WIN_TITLE=NoKeyAgent GUI"
 
-if "%GUI%"=="1" (
-    echo [INFO] Starting AutoHotkey v2 bridge...
-    start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
-    timeout /t 2 /nobreak >nul
-    echo [INFO] Starting NoKeyAgent GUI...
-    if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"
-    if defined MODE echo [INFO] Mode: %MODE%
-    if defined WORKFLOW echo [INFO] Workflow: %WORKFLOW%
-    if defined SKILL echo [INFO] Skill: %SKILL%
-    start "NoKeyAgent GUI" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%" --gui%PY_ARGS%"
-    exit /b 0
-)
-
-echo [INFO] Starting AutoHotkey v2 bridge...
-start "Agent AHK Bridge" "%AHK_EXE%" "%AHK_SCRIPT%"
-
-timeout /t 2 /nobreak >nul
-
-echo [INFO] Starting Python orchestrator...
 if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"
 if defined MODE echo [INFO] Mode: %MODE%
 if defined WORKFLOW echo [INFO] Workflow: %WORKFLOW%
 if defined SKILL echo [INFO] Skill: %SKILL%
-start "Agent Orchestrator" /d "%AGENT_DIR%" cmd /k ""%PY_EXE%" "%PY_SCRIPT%"%PY_ARGS%"
+
+set "RUNNER_PS1=%AGENT_DIR%\ahk_python_runner.ps1"
+set "RUNNER_ARGS=-AhkExe "%AHK_EXE%" -AhkScript "%AHK_SCRIPT%" -PyExe "%PY_EXE%" -PyScript "%PY_SCRIPT%""
+if "%GUI%"=="1" set "RUNNER_ARGS=%RUNNER_ARGS% -Gui"
+if defined WORKSPACE_DIR set "RUNNER_ARGS=%RUNNER_ARGS% -Workspace "%WORKSPACE_DIR%""
+if defined MODE set "RUNNER_ARGS=%RUNNER_ARGS% -Mode "%MODE%""
+if defined WORKFLOW set "RUNNER_ARGS=%RUNNER_ARGS% -Workflow "%WORKFLOW%""
+if defined SKILL set "RUNNER_ARGS=%RUNNER_ARGS% -Skill "%SKILL%""
+
+start "%WIN_TITLE%" /d "%AGENT_DIR%" cmd /k powershell -NoProfile -ExecutionPolicy Bypass -File "%RUNNER_PS1%" %RUNNER_ARGS%
 exit /b 0

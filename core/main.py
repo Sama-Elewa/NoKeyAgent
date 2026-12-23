@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -242,6 +244,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _start_heartbeat_thread(
+    heartbeat_path: Path | str,
+    stop_event: threading.Event,
+    interval_sec: float = 2.0,
+) -> threading.Thread:
+    hb = Path(heartbeat_path)
+    hb.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write_beat() -> None:
+        try:
+            atomic_write_text(hb, f"{time.time():.3f}\n")
+        except OSError:
+            pass
+
+    _write_beat()
+
+    def _loop() -> None:
+        while not stop_event.wait(interval_sec):
+            _write_beat()
+        try:
+            hb.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_loop, name="orchestrator-heartbeat", daemon=True)
+    t.start()
+    return t
+
+
+def _stop_heartbeat_thread(
+    heartbeat_path: Path | str,
+    stop_event: threading.Event,
+    thread: threading.Thread,
+    timeout_sec: float = 2.0,
+) -> None:
+    stop_event.set()
+    thread.join(timeout=timeout_sec)
+    try:
+        Path(heartbeat_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -435,12 +480,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         if machine.skill is not None:
             print(machine.format_active_skill_summary(), flush=True)
+        hb_state_dir = getattr(machine, "state_dir", None) or resolve_state_dir(settings)
+        hb_path = hb_state_dir / "orchestrator.heartbeat"
+        hb_stop = threading.Event()
+        hb_thread = _start_heartbeat_thread(hb_path, hb_stop)
         try:
             machine.run()
             return 0
         except KeyboardInterrupt:
             print("\nInterrupted by user (Ctrl+C).")
             return 130
+        finally:
+            _stop_heartbeat_thread(hb_path, hb_stop, hb_thread)
 
     selected_skill = None
     if args.skill is not None:
@@ -460,15 +511,21 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError as exc:
             print(f"ERROR: Could not load GUI (tkinter required): {exc}", file=sys.stderr)
             return 1
-        return launch_gui(
-            settings,
-            repo_root=BASE_DIR,
-            workspace_override=args.workspace,
-            mode_override=args.mode,
-            workflow_override=workflow_override,
-            skill_name=selected_skill.name if selected_skill is not None else None,
-            use_memory_override=use_memory_override,
-        )
+        hb_path = resolve_state_dir(settings) / "orchestrator.heartbeat"
+        hb_stop = threading.Event()
+        hb_thread = _start_heartbeat_thread(hb_path, hb_stop)
+        try:
+            return launch_gui(
+                settings,
+                repo_root=BASE_DIR,
+                workspace_override=args.workspace,
+                mode_override=args.mode,
+                workflow_override=workflow_override,
+                skill_name=selected_skill.name if selected_skill is not None else None,
+                use_memory_override=use_memory_override,
+            )
+        finally:
+            _stop_heartbeat_thread(hb_path, hb_stop, hb_thread)
 
     try:
         machine = AgentStateMachine(
@@ -486,12 +543,18 @@ def main(argv: list[str] | None = None) -> int:
     if machine.skill is not None:
         print(machine.format_active_skill_summary(), flush=True)
 
+    hb_state_dir = getattr(machine, "state_dir", None) or resolve_state_dir(settings)
+    hb_path = hb_state_dir / "orchestrator.heartbeat"
+    hb_stop = threading.Event()
+    hb_thread = _start_heartbeat_thread(hb_path, hb_stop)
     try:
         machine.run()
         return 0
     except KeyboardInterrupt:
         print("\nInterrupted by user (Ctrl+C).")
         return 130
+    finally:
+        _stop_heartbeat_thread(hb_path, hb_stop, hb_thread)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core import main as core_main
@@ -200,3 +205,99 @@ class TestStateMachineAndWorkspaceGuard(unittest.TestCase):
         # Sanity check session persistence round-trip uses valid JSON
         raw = json.loads(self.sm.session_path.read_text(encoding="utf-8"))
         self.assertIn("first_run", raw)
+
+    def test_trim_log_file_if_needed_threshold_and_do_enter(self) -> None:
+        exact_2000 = "".join(f"line-{i:04d}\n" for i in range(1, 2001))
+        self.sm.log_file.write_text(exact_2000, encoding="utf-8")
+        self.sm._trim_log_file_if_needed()
+        lines_2000 = self.sm.log_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines_2000), 2000)
+        self.assertEqual(lines_2000[0], "line-0001")
+
+        over_2000 = "".join(f"line-{i:04d}\n" for i in range(1, 2106))
+        self.sm.log_file.write_text(over_2000, encoding="utf-8")
+        self.sm._trim_log_file_if_needed()
+        kept_lines = self.sm.log_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(kept_lines[0], "line-1106")
+        self.assertEqual(kept_lines[999], "line-2105")
+        self.assertIn("Trimmed 1105 oldest lines", kept_lines[1000])
+        self.assertEqual(len(kept_lines), 1001)
+
+        # _do_enter invokes trimming automatically
+        over_enter = "".join(f"enter-{i:04d}\n" for i in range(1, 2051))
+        self.sm.log_file.write_text(over_enter, encoding="utf-8")
+        self.sm.state = State.ENTER
+        atomic_write_text(self.sm.incoming_path, '{"protocol_version": 1, "calls": []}')
+        atomic_write_json(self.sm.ahk_event_path, {"event": "manual_capture"})
+        self.assertEqual(self.sm._do_enter(), State.PROCESS)
+        enter_lines = self.sm.log_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(enter_lines[0], "enter-1051")
+        self.assertEqual(enter_lines[999], "enter-2050")
+
+    def test_default_quit_ahk_on_finish_and_session_deletion(self) -> None:
+        repo_root = Path(core_main.__file__).resolve().parent.parent
+        repo_settings = safe_read_json(repo_root / "config" / "settings.json")
+        self.assertTrue(repo_settings["ahk"]["quit_ahk_on_finish"])
+
+        settings = _make_settings(self.tmp_root / "quit_default")
+        settings["ahk"] = {}
+        sm = AgentStateMachine(settings)
+        self.assertTrue(sm.session_path.exists())
+        with redirect_stdout(io.StringIO()):
+            sm._do_exit()
+        status = safe_read_json(sm.status_path)
+        self.assertEqual(status["command"], "quit_ahk")
+        self.assertFalse(sm.session_path.exists())
+
+    def test_heartbeat_thread_writes_epoch_and_cleans_up(self) -> None:
+        hb_path = self.tmp_root / "hb_unit" / "orchestrator.heartbeat"
+        stop_event = threading.Event()
+        before = time.time()
+        thread = core_main._start_heartbeat_thread(hb_path, stop_event, interval_sec=0.1)
+        try:
+            self.assertTrue(hb_path.exists())
+            val = float(hb_path.read_text(encoding="utf-8").strip())
+            self.assertGreaterEqual(val, before - 1.0)
+            self.assertLessEqual(val, time.time() + 1.0)
+        finally:
+            core_main._stop_heartbeat_thread(hb_path, stop_event, thread)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(hb_path.exists())
+
+    def test_main_wires_heartbeat_across_run_gui_and_routine(self) -> None:
+        settings = _make_settings(self.tmp_root / "hb_main")
+        hb_path = self.tmp_root / "hb_main" / "state" / "orchestrator.heartbeat"
+        seen: list[tuple[str, bool]] = []
+
+        def fake_run(_self: AgentStateMachine) -> None:
+            seen.append(("run", hb_path.exists()))
+
+        def fake_gui(*_args, **_kwargs) -> int:
+            seen.append(("gui", hb_path.exists()))
+            return 0
+
+        fake_routine = SimpleNamespace(
+            name="demo",
+            workspace="",
+            workflow="do",
+            preset="auto",
+            skill=None,
+            use_memory=False,
+            task_template="Do demo task",
+        )
+
+        with patch.object(core_main, "safe_read_json", return_value=settings), patch.object(
+            AgentStateMachine, "run", fake_run
+        ), patch("core.gui.launch_gui", fake_gui), patch.object(
+            core_main, "load_routine", return_value=fake_routine
+        ), patch.object(
+            core_main, "format_routine_summary", return_value="Routine: demo"
+        ), redirect_stdout(io.StringIO()):
+            self.assertEqual(core_main.main([]), 0)
+            self.assertFalse(hb_path.exists())
+            self.assertEqual(core_main.main(["--gui"]), 0)
+            self.assertFalse(hb_path.exists())
+            self.assertEqual(core_main.main(["--run-routine", "demo"]), 0)
+            self.assertFalse(hb_path.exists())
+
+        self.assertEqual(seen, [("run", True), ("gui", True), ("run", True)])
