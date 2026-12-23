@@ -128,6 +128,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     history_group = parser.add_mutually_exclusive_group()
     history_group.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run local environment, config, profile, calibration, and IPC diagnostics and exit.",
+    )
+    history_group.add_argument(
         "--list-skills",
         action="store_true",
         help="List available declarative skills under skills/ and exit.",
@@ -168,6 +173,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     args = build_arg_parser().parse_args(argv)
+
+    if args.doctor:
+        if args.skill is not None:
+            print("ERROR: --doctor cannot be combined with --skill.", file=sys.stderr)
+            return 1
+        if args.dry_run or args.force:
+            print("ERROR: --dry-run and --force require --undo-run or --undo-last.", file=sys.stderr)
+            return 1
+        from core.doctor import run_doctor
+
+        report = run_doctor(BASE_DIR, workspace_override=args.workspace)
+        print(report.format_report())
+        return report.exit_code
 
     settings_path = BASE_DIR / "config" / "settings.json"
     try:

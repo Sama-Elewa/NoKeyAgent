@@ -20,15 +20,19 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 ```text
 .
 |-- ahk/
-|   `-- bridge.ahk               # AutoHotkey v2 UI glue, hotkeys, calibrator, status poller
+|   |-- bridge.ahk               # AutoHotkey v2 UI glue, hotkeys, calibrator, status poller
+|   `-- profiles/                # Browser/site UI selector profiles
+|       `-- gemini_firefox.json  # Tested default: Google Gemini in Mozilla Firefox
 |-- config/
-|   `-- settings.json            # Portable paths, limits, timeouts, orchestrator & AHK settings
+|   `-- settings.json            # Portable paths, limits, active profile, orchestrator & AHK settings
 |-- core/
 |   |-- __init__.py
 |   |-- doc_reader.py            # Optional read-only .docx / .pdf text extraction
+|   |-- doctor.py                # Local environment, schema, profile, calibration & IPC diagnostics
 |   |-- history.py               # Pre-edit backups, created-file manifest, JSONL ledger & undo
 |   |-- main.py                  # Orchestrator entry point
 |   |-- permissions.py           # Permission presets, overrides & inline console approvals
+|   |-- profiles.py              # Browser profile loader, validator & override merge logic
 |   |-- sandbox.py               # WorkspaceSandbox path enforcement
 |   |-- sanitizer.py             # BOM/invisible stripping, JSON extraction, atomic I/O
 |   |-- skills.py                # Declarative skill loader, validator & summaries
@@ -65,7 +69,7 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 - **Windows 10 / 11**
 - **Python 3.10+** (tested with Python 3.12 via MSYS2 MinGW64)
 - **AutoHotkey v2.0** (`AutoHotkey64.exe`)
-- **Desktop browser** logged into a web AI chat UI (tested with Mozilla Firefox and Google Gemini)
+- **Desktop browser** logged into a supported web AI chat UI — currently only the **`gemini_firefox`** profile (Google Gemini in Mozilla Firefox on Windows) is included and tested. Other browsers or chat UIs are not claimed to work out of the box and require adding/tuning a custom profile plus recalibration.
 
 ## Setup
 
@@ -202,32 +206,70 @@ All paths default to relative values resolved against the repository root (`"."`
     "state_dir": "state",
     "log_file": "logs/agent.log"
   },
+  "orchestrator": {
+    "poll_interval_ms": 250,
+    "capture_timeout_sec": 240,
+    "needs_attention_failures": 2,
+    "auto_exit_on_finish": true
+  },
+  "profile": "gemini_firefox",
   "ahk": {
     "poll_interval_ms": 250,
-    "chat_window_title_hint": "Gemini",
-    "stop_detect_mode": "match_idle",
     "color_tolerance": 18,
     "start_appear_timeout_ms": 10000,
     "response_timeout_ms": 180000,
     "post_stop_delay_ms": 250,
-    "scroll_end_key": "End",
-    "scroll_settle_ms": 1000,
-    "copy_mode": "keyboard",
     "copy_anchor": "chat_input",
-    "copy_focus_key": "Tab",
-    "copy_focus_steps": 3,
     "copy_focus_step_delay_ms": 120,
     "copy_activate_key": "Enter",
     "copy_activate_delay_ms": 120,
     "copy_retries": 3,
     "clip_wait_sec": 3.0,
-    "send_method": "enter",
     "paste_settle_ms": 150,
     "click_settle_ms": 120,
     "quit_ahk_on_finish": false
   }
 }
 ```
+
+### Browser Profiles (`ahk\profiles\`)
+
+Browser and UI selector defaults live in `ahk\profiles\<name>.json` and are selected via the top-level `profile` key in `config\settings.json`. Both `core\main.py` and `ahk\bridge.ahk` merge settings with strict precedence:
+
+1. Built-in defaults
+2. `ahk\profiles\<profile>.json` (selectors: `chat_window_title_hint`, `stop_detect_mode`, `scroll_end_key`, `scroll_settle_ms`, `copy_mode`, `copy_focus_key`, `copy_focus_steps`, `send_method`)
+3. `config\settings.json` -> `ahk` (optional local overrides)
+4. `state\ahk_calibration.json` (highest priority; a calibrated `0` for `scroll_click_x`/`scroll_click_y` does not overwrite a non-zero override)
+
+**Currently supported & tested profile:**
+
+| Profile | Browser | Web UI | Notes |
+| :--- | :--- | :--- | :--- |
+| `gemini_firefox` | Mozilla Firefox (Windows) | Google Gemini | Default profile (`keyboard` copy via `Shift+Tab` x3 -> `Enter`, `match_idle` stop detection, `End` scroll key). |
+
+Other browsers (Chrome, Edge, Brave, etc.) and other web chat UIs are **not** bundled or verified yet. To experiment with another UI, copy `ahk\profiles\gemini_firefox.json` to a new filename, adjust the selector keys, point `"profile"` to it in `config\settings.json`, run `python core\main.py --doctor`, and recalibrate with `Ctrl+Alt+C`.
+
+### Connection Health Status (`ipc\status.json`)
+
+Both `core\state_machine.py` and `ahk\bridge.ahk` write explicit `health`, `health_detail`, and `consecutive_failures` fields into `ipc\status.json` and surface honest tooltip/console messages instead of silently guessing:
+
+| Health State | Meaning |
+| :--- | :--- |
+| `uncalibrated` | `state\ahk_calibration.json` is missing or required coordinates (`chat_input_x/y`, or `copy_btn_x/y` in `click` mode) are `(0, 0)`. |
+| `window_missing` | The locked `chat_hwnd` and fallback `chat_window_title_hint` do not match any open window. |
+| `ready` | Calibration exists and the target chat window is detected (resets after a successful capture, manual rescue, or recalibration). |
+| `busy` | `send_and_capture` is actively pasting, waiting for generation, or copying a reply. |
+| `needs_attention` | Triggered by a bad/missing profile config or after `orchestrator.needs_attention_failures` (default `2`) consecutive capture failures / copy misses. |
+
+### Diagnostics (`--doctor`)
+
+Run local pre-flight checks without modifying repository files:
+
+```bat
+python core\main.py --doctor
+```
+
+Checks Python version (`3.10+`), `config\settings.json` schema, repo-relative paths, the active profile JSON, optional document dependencies (`python-docx`, `pypdf`), `state\ahk_calibration.json` presence/age/non-zero coordinates, `ipc\prompt_init.txt` presence/non-empty content, and the last reported `status.json` health state. Prints concrete fix steps for each warning/failure and exits non-zero (`1`) only on hard errors.
 
 ### Permissions & Inline Approvals (`permissions`)
 
@@ -295,14 +337,14 @@ Newly created files are tracked in `manifest.json` and deleted during undo only 
 Other top-level sections:
 
 - **`enter`:** `keyword_regex`, `capture_selection`.
-- **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `auto_exit_on_finish`.
+- **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `needs_attention_failures`, `auto_exit_on_finish`.
 - **`limits`:** `max_turns`, `max_consecutive_errors`, `max_tool_calls_per_turn`, command timeouts, stdout/stderr truncation limits, `max_file_read_lines`, `max_list_dir_entries`, `max_list_dir_depth`.
 
 ## Troubleshooting
 
 - **Wrong window gets pasted into (or nothing happens):** `bridge.ahk` locks onto `chat_hwnd` in `state\ahk_calibration.json` first, falling back to `chat_window_title_hint`. Run `Ctrl+Alt+C` on the window you want to target (keep that chat as the active tab). Closing and reopening a browser window changes its `hwnd`.
 - **Scrolling (`End`) does not reach the bottom:** Make sure `scroll_click_x`/`scroll_click_y` lands inside the open message column (not the sidebar), use `"End"` instead of `"NumpadEnd"` when NumLock is on, and raise `scroll_settle_ms` if smooth scrolling is still moving.
-- **Keyboard Copy misses the Copy button:** Adjust `copy_focus_steps` (e.g., `2` or `4`) in `config\settings.json` and press `Ctrl+Alt+R`.
+- **Keyboard Copy misses the Copy button:** Adjust `copy_focus_steps` (e.g., `2` or `4`) in `ahk\profiles\gemini_firefox.json` (or override it under `ahk` in `config\settings.json`) and press `Ctrl+Alt+R`.
 - **Auto-copy failed or someone moved the mouse:** Copy the latest AI reply in the browser and press `Ctrl+Alt+M` to feed it directly into `ipc\incoming.json` and continue without re-sending the prompt.
 - **`protocol_error` on valid-looking JSON:** Make sure `ipc\prompt_init.txt` requires a triple-backtick `json` fence, and confirm `core\sanitizer.py` uses balanced-brace extraction rather than a non-greedy regex.
 

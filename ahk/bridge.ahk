@@ -19,6 +19,7 @@ HOTKEY_QUIT      := "^!q"   ; Ctrl+Alt+Q  -> Safety quit (signals Python + exits
 BASE_DIR := ""
 SplitPath(A_ScriptDir, , &BASE_DIR)
 SETTINGS_PATH := BASE_DIR . "\config\settings.json"
+PROFILES_DIR  := BASE_DIR . "\ahk\profiles"
 CAL_PATH      := BASE_DIR . "\state\ahk_calibration.json"
 IPC_DIR       := BASE_DIR . "\ipc"
 OUTGOING_PATH := IPC_DIR . "\outgoing.txt"
@@ -31,13 +32,22 @@ CoordMode("Pixel", "Client")
 
 global gCfg := Map()
 global gLastCmdId := 0
+global gLastState := ""
+global gLastTurn := 0
 global gCancelCapture := false
 global gBusy := false
 global gCalStep := 0
 global gCalData := Map()
+global gActiveProfile := ""
+global gProfileError := ""
+global gHealth := "uncalibrated"
+global gHealthDetail := ""
+global gConsecFailures := 0
+global gLastHealthCheck := 0
 
 LoadConfig()
 SyncInitialCommandId()
+RefreshHealth(true)
 
 Hotkey(HOTKEY_TRIGGER, OnTriggerHotkey)
 Hotkey(HOTKEY_CALIBRATE, OnCalibrateHotkey)
@@ -170,16 +180,19 @@ OnCalibrateHotkey(*) {
 }
 
 FinishCalibration(totalSteps, copyMode) {
-    global gCalData, CAL_PATH
+    global gCalData, CAL_PATH, gConsecFailures, gHealth, gHealthDetail
     SaveCalibration(CAL_PATH, gCalData)
+    gConsecFailures := 0
     LoadConfig()
+    RefreshHealth(true)
     fullTitle := gCalData["chat_window_title_hint"]
     shortTitle := (StrLen(fullTitle) > 55) ? SubStr(fullTitle, 1, 52) . "..." : fullTitle
+    detailLine := (gHealth != "ready" && gHealthDetail != "") ? ("`nStatus [" . gHealth . "]: " . gHealthDetail) : ("`nHealth: " . gHealth)
     ShowTip(
         "Calibration COMPLETE (" . totalSteps . "/" . totalSteps . ", " . copyMode . " copy)!`n"
         . "Locked to: " . shortTitle . " (hwnd " . gCalData["chat_hwnd"] . ")`n"
-        . "Saved to state\ahk_calibration.json",
-        5000
+        . "Saved to state\ahk_calibration.json" . detailLine,
+        5500
     )
 }
 
@@ -198,7 +211,7 @@ OnQuitHotkey(*) {
 }
 
 OnManualCaptureHotkey(*) {
-    global gBusy, gCancelCapture, INCOMING_PATH
+    global gBusy, gCancelCapture, INCOMING_PATH, gConsecFailures
     Critical("On")
 
     candidate := StripBom(A_Clipboard)
@@ -213,6 +226,8 @@ OnManualCaptureHotkey(*) {
     if !AtomicWriteUtf8Raw(INCOMING_PATH, candidate)
         return
 
+    gConsecFailures := 0
+    RefreshHealth(true)
     WriteSimpleEvent("manual_capture")
     warn := InStr(candidate, "{") ? "" : "`nWarning: no '{' found in copied text."
     ShowTip("Manual capture sent (" . StrLen(candidate) . " chars)" . warn, 3500)
@@ -225,14 +240,16 @@ WriteSimpleEvent(eventName) {
 }
 
 ShowStartupTip() {
-    global gCfg, HOTKEY_TRIGGER, HOTKEY_MANUAL
+    global gCfg, HOTKEY_TRIGGER, HOTKEY_MANUAL, gActiveProfile, gHealth, gHealthDetail
     copyMode := gCfg["copy_mode"]
     stepsLabel := (copyMode = "click") ? "4-step" : "3-step"
+    profileLabel := (gActiveProfile != "") ? gActiveProfile : "defaults"
     targetLabel := gCfg["chat_hwnd"] ? ("hwnd " . gCfg["chat_hwnd"]) : "uncalibrated"
+    detailLine := (gHealthDetail != "") ? ("`n" . gHealthDetail) : ""
     ShowTip(
-        "Agent bridge ready (" . copyMode . " copy | " . targetLabel . ")`n"
+        "Agent bridge [" . gHealth . "] | profile: " . profileLabel . " (" . copyMode . " copy | " . targetLabel . ")" . detailLine . "`n"
         . "Calibrate (" . stepsLabel . "): Ctrl+Alt+C | Trigger: " . HOTKEY_TRIGGER . " | Manual: " . HOTKEY_MANUAL,
-        4000
+        5000
     )
 }
 
@@ -240,9 +257,13 @@ ShowStartupTip() {
 ; STATUS POLLER
 ; ============================================================
 PollStatus() {
-    global gBusy, gLastCmdId, gCfg, STATUS_PATH
+    global gBusy, gLastCmdId, gLastState, gLastTurn, gCfg, gLastHealthCheck, STATUS_PATH
     if (gBusy)
         return
+    if (A_TickCount - gLastHealthCheck >= 2000) {
+        gLastHealthCheck := A_TickCount
+        RefreshHealth(false)
+    }
     if !FileExist(STATUS_PATH)
         return
 
@@ -265,6 +286,8 @@ PollStatus() {
         return
 
     gLastCmdId := cmdId
+    gLastState := st.Get("state", "")
+    gLastTurn := Integer(st.Get("turn", 0))
     cmd := st.Get("command", "")
     msg := st.Get("message", "")
 
@@ -287,6 +310,7 @@ PollStatus() {
             HandleSendAndCapture(cmdId, st.Get("state", "process"), Integer(st.Get("turn", 0)))
         } finally {
             gBusy := false
+            gLastHealthCheck := A_TickCount
             SetTimer(PollStatus, gCfg["poll_interval_ms"])
         }
     }
@@ -296,39 +320,51 @@ PollStatus() {
 ; SEND OUTGOING.TXT & CAPTURE INCOMING.JSON
 ; ============================================================
 HandleSendAndCapture(cmdId, stateName, turnNum) {
-    global gCfg, gCancelCapture, OUTGOING_PATH, INCOMING_PATH
+    global gCfg, gCancelCapture, OUTGOING_PATH, INCOMING_PATH, gHealth, gHealthDetail, gConsecFailures, gProfileError
     gCancelCapture := false
 
+    if (gProfileError != "") {
+        FailCapture(stateName, turnNum, cmdId, gProfileError, "needs_attention")
+        return
+    }
     if (gCfg["chat_input_x"] = 0 && gCfg["chat_input_y"] = 0) {
-        WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Not calibrated. Run Ctrl+Alt+C first.")
+        FailCapture(stateName, turnNum, cmdId, "Not calibrated. Run Ctrl+Alt+C first.", "uncalibrated")
         return
     }
     if (gCfg["copy_mode"] = "click" && gCfg["copy_btn_x"] = 0 && gCfg["copy_btn_y"] = 0) {
-        WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Copy button not calibrated. Run Ctrl+Alt+C.")
+        FailCapture(stateName, turnNum, cmdId, "Copy button not calibrated. Run Ctrl+Alt+C.", "uncalibrated")
         return
     }
     if !FileExist(OUTGOING_PATH) {
-        WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "ipc\outgoing.txt missing.")
+        FailCapture(stateName, turnNum, cmdId, "ipc\outgoing.txt missing.")
         return
     }
 
     outgoingText := StripBom(FileRead(OUTGOING_PATH, "UTF-8"))
     if (Trim(outgoingText) = "") {
-        WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "ipc\outgoing.txt is empty.")
+        FailCapture(stateName, turnNum, cmdId, "ipc\outgoing.txt is empty.")
         return
     }
 
     targetHwnd := ResolveChatHwnd()
     if (!targetHwnd) {
-        WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Chat window not found. Re-calibrate with Ctrl+Alt+C.")
+        hint := gCfg["chat_window_title_hint"]
+        missMsg := "Chat window not found" . (hint != "" ? " (hint: " . hint . ")" : "") . ". Open it or re-calibrate with Ctrl+Alt+C."
+        FailCapture(stateName, turnNum, cmdId, missMsg, "window_missing")
         return
     }
+
+    gHealth := "busy"
+    gHealthDetail := "Turn " . turnNum . ": sending outgoing.txt and waiting for reply."
+    WriteAhkStatus(stateName, turnNum, "health", cmdId, gHealthDetail, "busy", gHealthDetail)
 
     oldClip := ClipboardAll()
     try {
         if !ActivateChatWindow(targetHwnd) {
-            if (!gCancelCapture)
-                WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Failed to focus chat window.")
+            if (!gCancelCapture) {
+                fh := WinExist("ahk_id " . targetHwnd) ? "" : "window_missing"
+                FailCapture(stateName, turnNum, cmdId, "Failed to focus chat window.", fh)
+            }
             return
         }
         if (gCancelCapture)
@@ -343,7 +379,7 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         A_Clipboard := outgoingText
         if !ClipWait(2) {
             if (!gCancelCapture)
-                WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Clipboard failed to load outgoing.txt.")
+                FailCapture(stateName, turnNum, cmdId, "Clipboard failed to load outgoing.txt.")
             return
         }
         if (gCancelCapture)
@@ -361,7 +397,7 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
 
         if !WaitForGenerationDone(targetHwnd) {
             if (!gCancelCapture)
-                WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Timed out waiting for model response to finish.")
+                FailCapture(stateName, turnNum, cmdId, "Timed out waiting for model response to finish.")
             return
         }
         if (gCancelCapture)
@@ -372,8 +408,10 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
             return
 
         if !ActivateChatWindow(targetHwnd) {
-            if (!gCancelCapture)
-                WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Lost chat window focus before copying.")
+            if (!gCancelCapture) {
+                fh := WinExist("ahk_id " . targetHwnd) ? "" : "window_missing"
+                FailCapture(stateName, turnNum, cmdId, "Lost chat window focus before copying.", fh)
+            }
             return
         }
         if (gCancelCapture)
@@ -409,7 +447,7 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
                 failMsg := "Keyboard copy (Shift+" . gCfg["copy_focus_key"] . " x" . gCfg["copy_focus_steps"] . " -> " . gCfg["copy_activate_key"] . ") did not populate clipboard."
             else
                 failMsg := "Copy button did not populate clipboard."
-            WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, failMsg)
+            FailCapture(stateName, turnNum, cmdId, failMsg)
             return
         }
 
@@ -418,10 +456,13 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
             if (gCancelCapture)
                 return
             if !AtomicWriteUtf8Raw(INCOMING_PATH, copiedText) {
-                WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, "Failed to write ipc\incoming.json.")
+                FailCapture(stateName, turnNum, cmdId, "Failed to write ipc\incoming.json.")
                 return
             }
-            WriteAhkStatus(stateName, turnNum, "capture_done", cmdId, "Captured response.")
+            gConsecFailures := 0
+            gHealth := "ready"
+            gHealthDetail := "Last capture succeeded."
+            WriteAhkStatus(stateName, turnNum, "capture_done", cmdId, "Captured response.", "ready", gHealthDetail)
         } finally {
             Critical("Off")
         }
@@ -618,14 +659,86 @@ ColorMatches(hexA, hexB, tol) {
     return (Abs(rA - rB) <= tol) && (Abs(gA - gB) <= tol) && (Abs(bA - bB) <= tol)
 }
 
-WriteAhkStatus(stateName, turnNum, cmd, cmdId, msg) {
-    global STATUS_PATH
+RefreshHealth(forceWrite := false) {
+    global gCfg, gHealth, gHealthDetail, gConsecFailures, gProfileError, gBusy, gLastCmdId, gLastState, gLastTurn
+    if (gBusy)
+        return
+    threshold := Max(1, Integer(gCfg.Get("needs_attention_failures", 2)))
+    newHealth := "ready"
+    newDetail := ""
+
+    if (gProfileError != "") {
+        newHealth := "needs_attention"
+        newDetail := gProfileError
+    } else if (gCfg["chat_input_x"] = 0 && gCfg["chat_input_y"] = 0) {
+        newHealth := "uncalibrated"
+        newDetail := "Chat input not calibrated. Press Ctrl+Alt+C over the target chat window."
+    } else if (gCfg["copy_mode"] = "click" && gCfg["copy_btn_x"] = 0 && gCfg["copy_btn_y"] = 0) {
+        newHealth := "uncalibrated"
+        newDetail := "Copy button not calibrated for click mode. Press Ctrl+Alt+C."
+    } else if (!ResolveChatHwnd()) {
+        newHealth := "window_missing"
+        hint := gCfg["chat_window_title_hint"]
+        newDetail := "Target chat window not found" . (hint != "" ? " (hint: " . hint . ")" : "") . ". Open it or press Ctrl+Alt+C."
+    } else if (gConsecFailures >= threshold) {
+        newHealth := "needs_attention"
+        newDetail := (gHealth = "needs_attention" && gHealthDetail != "")
+            ? gHealthDetail
+            : (gConsecFailures . " consecutive capture failures. Check chat tab, Ctrl+Alt+C to recalibrate, or Ctrl+Alt+M to rescue.")
+    } else {
+        newHealth := "ready"
+        newDetail := (gHealth = "ready" && gHealthDetail != "") ? gHealthDetail : "Target window detected."
+    }
+
+    stateChanged := (newHealth != gHealth)
+    gHealth := newHealth
+    gHealthDetail := newDetail
+    if (forceWrite || stateChanged) {
+        WriteAhkStatus(gLastState, gLastTurn, "health", gLastCmdId, newDetail, newHealth, newDetail)
+        if (!forceWrite && stateChanged && (newHealth = "window_missing" || newHealth = "uncalibrated" || newHealth = "needs_attention"))
+            ShowTip("Bridge health [" . newHealth . "]: " . newDetail, 4500)
+    }
+}
+
+FailCapture(stateName, turnNum, cmdId, msg, forcedHealth := "") {
+    global gCfg, gHealth, gHealthDetail, gConsecFailures
+    threshold := Max(1, Integer(gCfg.Get("needs_attention_failures", 2)))
+    if (forcedHealth = "uncalibrated" || forcedHealth = "window_missing") {
+        gHealth := forcedHealth
+        gHealthDetail := msg
+        ShowTip("Capture failed [" . gHealth . "]: " . msg, 5500)
+    } else if (forcedHealth = "needs_attention") {
+        gHealth := "needs_attention"
+        gHealthDetail := msg
+        ShowTip("Bridge NEEDS ATTENTION: " . msg, 6500)
+    } else {
+        gConsecFailures += 1
+        if (gConsecFailures >= threshold) {
+            gHealth := "needs_attention"
+            gHealthDetail := gConsecFailures . " consecutive capture failures (last: " . msg . "). Check chat tab or press Ctrl+Alt+M."
+            ShowTip("Bridge NEEDS ATTENTION [" . gConsecFailures . " failures]: " . msg . "`nCheck chat tab, Ctrl+Alt+C to recalibrate, or Ctrl+Alt+M to rescue.", 6500)
+        } else {
+            gHealth := "ready"
+            gHealthDetail := "Capture failure " . gConsecFailures . "/" . threshold . ": " . msg
+            ShowTip("Capture failed (" . gConsecFailures . "/" . threshold . "): " . msg, 5000)
+        }
+    }
+    WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, msg, gHealth, gHealthDetail)
+}
+
+WriteAhkStatus(stateName, turnNum, cmd, cmdId, msg, health := "", healthDetail := "") {
+    global STATUS_PATH, gHealth, gHealthDetail, gConsecFailures
+    useHealth := (health != "") ? health : gHealth
+    useDetail := (healthDetail != "") ? healthDetail : gHealthDetail
     json := '{'
         . '"state":"' . JsonEscape(stateName) . '",'
         . '"turn":' . Integer(turnNum) . ','
         . '"command":"' . JsonEscape(cmd) . '",'
         . '"command_id":' . Integer(cmdId) . ','
         . '"message":"' . JsonEscape(msg) . '",'
+        . '"health":"' . JsonEscape(useHealth) . '",'
+        . '"health_detail":"' . JsonEscape(useDetail) . '",'
+        . '"consecutive_failures":' . Integer(gConsecFailures) . ','
         . '"updated_at":"' . FormatTime(, "yyyy-MM-ddTHH:mm:ss") . '",'
         . '"source":"ahk"'
         . '}'
@@ -633,10 +746,49 @@ WriteAhkStatus(stateName, turnNum, cmd, cmdId, msg) {
 }
 
 ; ============================================================
-; CONFIG & CALIBRATION LOADING
+; CONFIG, PROFILE & CALIBRATION LOADING
 ; ============================================================
+ApplyProfile(rawName) {
+    global gCfg, PROFILES_DIR, gActiveProfile, gProfileError
+    clean := Trim(String(rawName))
+    if (StrLen(clean) > 5 && StrLower(SubStr(clean, -5)) = ".json")
+        clean := SubStr(clean, 1, StrLen(clean) - 5)
+    if (clean = "" || InStr(clean, "/") || InStr(clean, "\") || InStr(clean, "..") || InStr(clean, ":")) {
+        gProfileError := "Invalid profile name in settings.json: " . rawName
+        ShowTip(gProfileError, 6000)
+        return false
+    }
+    profPath := PROFILES_DIR . "\" . clean . ".json"
+    if !FileExist(profPath) {
+        gProfileError := "Profile file not found: ahk\profiles\" . clean . ".json"
+        ShowTip(gProfileError, 6000)
+        return false
+    }
+    try {
+        prof := JsonParse(FileRead(profPath, "UTF-8"))
+        if !(prof is Map) {
+            gProfileError := "Profile is not a JSON object: " . clean . ".json"
+            ShowTip(gProfileError, 6000)
+            return false
+        }
+        for k, v in prof {
+            if (k = "name" || k = "description" || k = "browser" || k = "site" || k = "notes")
+                continue
+            gCfg[k] := v
+        }
+        gActiveProfile := clean
+        return true
+    } catch as err {
+        gProfileError := "Profile JSON error (" . clean . ".json): " . err.Message
+        ShowTip(gProfileError, 6000)
+        return false
+    }
+}
+
 LoadConfig() {
-    global gCfg, SETTINGS_PATH, CAL_PATH
+    global gCfg, SETTINGS_PATH, CAL_PATH, gActiveProfile, gProfileError
+    gActiveProfile := ""
+    gProfileError := ""
     gCfg := Map(
         "poll_interval_ms", 250,
         "keyword_regex", "",
@@ -671,26 +823,42 @@ LoadConfig() {
         "clip_wait_sec", 3.0,
         "send_method", "enter",
         "paste_settle_ms", 150,
-        "click_settle_ms", 120
+        "click_settle_ms", 120,
+        "needs_attention_failures", 2
     )
 
+    root := ""
     if FileExist(SETTINGS_PATH) {
         try {
             root := JsonParse(FileRead(SETTINGS_PATH, "UTF-8"))
-            if (root is Map && root.Has("enter") && root["enter"] is Map) {
-                ent := root["enter"]
-                if ent.Has("keyword_regex")
-                    gCfg["keyword_regex"] := ent["keyword_regex"]
-                if ent.Has("capture_selection")
-                    gCfg["capture_selection"] := ent["capture_selection"]
-            }
-            if (root is Map && root.Has("ahk") && root["ahk"] is Map) {
-                for k, v in root["ahk"]
-                    gCfg[k] := v
-            }
         } catch as err {
-            ShowTip("settings.json parse error: " . err.Message, 5000)
+            gProfileError := "settings.json parse error: " . err.Message
+            ShowTip(gProfileError, 5500)
+            root := ""
         }
+    }
+
+    if (root is Map && root.Has("profile")) {
+        profName := Trim(String(root["profile"]))
+        if (profName != "")
+            ApplyProfile(profName)
+    }
+
+    if (root is Map && root.Has("enter") && root["enter"] is Map) {
+        ent := root["enter"]
+        if ent.Has("keyword_regex")
+            gCfg["keyword_regex"] := ent["keyword_regex"]
+        if ent.Has("capture_selection")
+            gCfg["capture_selection"] := ent["capture_selection"]
+    }
+    if (root is Map && root.Has("orchestrator") && root["orchestrator"] is Map) {
+        orch := root["orchestrator"]
+        if orch.Has("needs_attention_failures")
+            gCfg["needs_attention_failures"] := Max(1, Integer(orch["needs_attention_failures"]))
+    }
+    if (root is Map && root.Has("ahk") && root["ahk"] is Map) {
+        for k, v in root["ahk"]
+            gCfg[k] := v
     }
 
     if FileExist(CAL_PATH) {

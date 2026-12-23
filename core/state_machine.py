@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from core.history import DEFAULT_MAX_RUNS_KEPT, RunHistory, format_run_summary
 from core.permissions import PermissionGate, parse_permissions_config
+from core.profiles import load_effective_ahk_config
 from core.sandbox import WorkspaceSandbox
 from core.skills import (
     Skill,
@@ -39,6 +40,13 @@ class State(str, Enum):
 
 PROTECTED_REPO_DIRS = ("core", "ahk", "config", "state", "ipc", ".git")
 VALID_WORKFLOWS = ("ask", "plan", "do")
+VALID_HEALTH_STATES = (
+    "uncalibrated",
+    "window_missing",
+    "ready",
+    "busy",
+    "needs_attention",
+)
 MUTATING_TOOLS = frozenset({"write_file", "replace_in_file", "run_command"})
 WORKFLOW_PLACEHOLDER = "{{WORKFLOW_ADDENDUM}}"
 
@@ -191,7 +199,7 @@ class AgentStateMachine:
         raw_hist = settings.get("history")
         self.history_cfg = raw_hist if isinstance(raw_hist, dict) else {}
         self.orch = settings["orchestrator"]
-        self.ahk_cfg = settings["ahk"]
+        self.ahk_cfg = dict(settings.get("ahk", {})) if isinstance(settings.get("ahk"), dict) else {}
 
         repo_root = Path(__file__).resolve().parent.parent
         if skill is None:
@@ -275,6 +283,27 @@ class AgentStateMachine:
         self.status_path = self.ipc_dir / "status.json"
         self.ahk_event_path = self.ipc_dir / "ahk_event.json"
         self.session_path = self.state_dir / "session.json"
+        self.calibration_path = self.state_dir / "ahk_calibration.json"
+        raw_profile = settings.get("profile")
+        self.active_profile = (
+            raw_profile.strip() if isinstance(raw_profile, str) and raw_profile.strip() else None
+        )
+        self.ahk_cfg, self._profile_warnings = load_effective_ahk_config(
+            settings,
+            repo_root,
+            calibration_path=self.calibration_path,
+        )
+        self.needs_attention_failures = max(
+            1,
+            int(
+                self.orch.get(
+                    "needs_attention_failures",
+                    self.ahk_cfg.get("needs_attention_failures", 2),
+                )
+            ),
+        )
+        self._consecutive_capture_failures = 0
+        self.health, self._health_detail = self._compute_initial_health()
 
         self.ipc_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -372,17 +401,91 @@ class AgentStateMachine:
             except OSError:
                 pass
 
-    # ---------- IPC helpers ----------
+    # ---------- Health & IPC helpers ----------
 
-    def _write_status(self, command: str, message: str = "", bump_id: bool = False) -> int:
+    def _compute_initial_health(self) -> tuple[str, str]:
+        if self._profile_warnings:
+            return "needs_attention", "; ".join(self._profile_warnings)
+        if not self.calibration_path.exists():
+            return (
+                "uncalibrated",
+                "state\\ahk_calibration.json not found. Run Ctrl+Alt+C in bridge.ahk.",
+            )
+        if (
+            int(self.ahk_cfg.get("chat_input_x", 0)) == 0
+            and int(self.ahk_cfg.get("chat_input_y", 0)) == 0
+        ):
+            return (
+                "uncalibrated",
+                "Chat input coordinates are (0, 0). Run Ctrl+Alt+C in bridge.ahk.",
+            )
+        if (
+            str(self.ahk_cfg.get("copy_mode", "keyboard")).strip().lower() == "click"
+            and int(self.ahk_cfg.get("copy_btn_x", 0)) == 0
+            and int(self.ahk_cfg.get("copy_btn_y", 0)) == 0
+        ):
+            return (
+                "uncalibrated",
+                "Copy button coordinates are (0, 0) for click mode. Run Ctrl+Alt+C.",
+            )
+        return "ready", "Calibrated; waiting for bridge confirmation."
+
+    def _record_capture_success(self, detail: str) -> None:
+        self._consecutive_capture_failures = 0
+        self.health = "ready"
+        self._health_detail = detail
+
+    def _record_capture_failure(
+        self, err_msg: str, *, ahk_health: str = "", ahk_detail: str = ""
+    ) -> None:
+        if ahk_health in ("uncalibrated", "window_missing"):
+            self.health = ahk_health
+            self._health_detail = ahk_detail or err_msg
+            self.log("WARN", f"Bridge health -> {self.health}: {self._health_detail}")
+            return
+        self._consecutive_capture_failures += 1
+        if (
+            ahk_health == "needs_attention"
+            or self._consecutive_capture_failures >= self.needs_attention_failures
+        ):
+            self.health = "needs_attention"
+            self._health_detail = ahk_detail or (
+                f"{self._consecutive_capture_failures} consecutive capture failures "
+                f"(last: {err_msg}). Check the chat tab, press Ctrl+Alt+C to recalibrate, "
+                "or use Ctrl+Alt+M for manual rescue."
+            )
+            self.log("ERROR", f"Bridge health -> needs_attention: {self._health_detail}")
+        else:
+            self.health = "ready"
+            self._health_detail = (
+                f"Capture failure {self._consecutive_capture_failures}/"
+                f"{self.needs_attention_failures}: {err_msg}"
+            )
+            self.log("WARN", f"Bridge health warning: {self._health_detail}")
+
+    def _write_status(
+        self,
+        command: str,
+        message: str = "",
+        bump_id: bool = False,
+        health: str | None = None,
+        health_detail: str | None = None,
+    ) -> int:
         if bump_id:
             self._last_cmd_id += 1
+        if health is not None:
+            self.health = health
+        if health_detail is not None:
+            self._health_detail = health_detail
         payload = {
             "state": self.state.value,
             "turn": int(self.session.get("turn", 0)),
             "command": command,
             "command_id": self._last_cmd_id,
             "message": message,
+            "health": self.health,
+            "health_detail": self._health_detail,
+            "consecutive_failures": self._consecutive_capture_failures,
             "updated_at": _now_iso(),
             "source": "python",
         }
@@ -416,6 +519,8 @@ class AgentStateMachine:
             self.session["consecutive_errors"] = 0
             self.session["last_error_signature"] = ""
             self._last_block_reason = ""
+            self._consecutive_capture_failures = 0
+            self.health, self._health_detail = self._compute_initial_health()
             self._save_session()
             return State.ENTER
         return None
@@ -445,10 +550,13 @@ class AgentStateMachine:
 
     def _send_and_capture(self) -> tuple[bool, str, State | None]:
         """Send ipc/outgoing.txt via AHK and wait for ipc/incoming.json capture or manual_capture event."""
+        busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
         cmd_id = self._write_status(
             command="send_and_capture",
-            message=f"Turn {self.session['turn']}: sending outgoing.txt to chat...",
+            message=busy_detail,
             bump_id=True,
+            health="busy",
+            health_detail=busy_detail,
         )
         deadline = time.monotonic() + self.capture_timeout_sec
 
@@ -460,9 +568,12 @@ class AgentStateMachine:
                     return False, "interrupted", override
                 if evt.get("event") == "manual_capture":
                     if self._has_nonempty_incoming():
+                        self._record_capture_success("Manual capture succeeded.")
                         self.log("INFO", "Manual capture event received while waiting -> process.")
                         return True, "manual", None
-                    return False, "Manual capture fired, but ipc\\incoming.json is empty.", None
+                    err = "Manual capture fired, but ipc\\incoming.json is empty."
+                    self._record_capture_failure(err)
+                    return False, err, None
 
             try:
                 st = safe_read_json(self.status_path, default=None)
@@ -472,13 +583,22 @@ class AgentStateMachine:
             if isinstance(st, dict) and st.get("source") == "ahk" and int(st.get("command_id", -1)) == cmd_id:
                 cmd = st.get("command")
                 if cmd == "capture_done":
+                    self._record_capture_success("Last capture succeeded.")
                     return True, "", None
                 if cmd == "capture_failed":
-                    return False, str(st.get("message") or "AHK reported capture_failed."), None
+                    err = str(st.get("message") or "AHK reported capture_failed.")
+                    self._record_capture_failure(
+                        err,
+                        ahk_health=str(st.get("health", "") or ""),
+                        ahk_detail=str(st.get("health_detail", "") or ""),
+                    )
+                    return False, err, None
 
             time.sleep(self.poll_sec)
 
-        return False, f"Timed out after {self.capture_timeout_sec:.0f}s waiting for AHK capture.", None
+        timeout_msg = f"Timed out after {self.capture_timeout_sec:.0f}s waiting for AHK capture."
+        self._record_capture_failure(timeout_msg)
+        return False, timeout_msg, None
 
     def _record_error(self, signature: str, force_increment: bool = False) -> int:
         if force_increment or signature == self.session.get("last_error_signature", ""):
@@ -761,6 +881,13 @@ class AgentStateMachine:
             self.log("INFO", f"Run ID: {self.run_history.run_id}")
         except OSError as exc:
             self.log("WARN", f"Could not initialize run history: {exc}")
+        profile_label = self.active_profile or "built-in defaults"
+        self.log(
+            "INFO",
+            f"Profile: {profile_label} | health={self.health} ({self._health_detail})",
+        )
+        for warn in self._profile_warnings:
+            self.log("WARN", warn)
         self.log("INFO", f"first_run={self.session['first_run']} | trigger hotkey in bridge.ahk")
 
         while True:
@@ -797,6 +924,7 @@ class AgentStateMachine:
                 return State.ENTER
             self._reset_errors()
             self._last_block_reason = ""
+            self._record_capture_success("Manual capture succeeded.")
             self._mark_first_run_done()
             self.session["turn"] = max(1, int(self.session.get("turn", 0)))
             self._save_session()
@@ -1048,6 +1176,7 @@ class AgentStateMachine:
                 return State.BLOCKED_WAITING
             self._reset_errors()
             self._last_block_reason = ""
+            self._record_capture_success("Manual capture succeeded.")
             self._mark_first_run_done()
             self.session["turn"] = int(self.session.get("turn", 0)) + 1
             self._save_session()
@@ -1088,6 +1217,7 @@ class AgentStateMachine:
                 self._last_block_reason = "Manual capture fired with empty ipc\\incoming.json."
                 self.log("WARN", self._last_block_reason)
                 return State.BLOCKED_SUSPENDED
+            self._record_capture_success("Manual capture succeeded.")
             self._mark_first_run_done()
             self.session["turn"] = max(1, int(self.session.get("turn", 0)))
             self._save_session()
