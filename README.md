@@ -78,6 +78,8 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 |   |-- incoming.json            # Captured model reply (runtime)
 |   |-- status.json              # Python <-> AHK command handshake (runtime)
 |   `-- ahk_event.json           # Hotkey event channel (runtime)
+|-- docs/
+|   `-- roadmap.md               # Implemented milestones and deferred design notes
 |-- logs/
 |   `-- agent.log                # Timestamped orchestrator log (runtime)
 |-- state/
@@ -85,13 +87,15 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 |   |-- backups/                 # Per-run pre-edit snapshots & manifest.json (gitignored)
 |   |-- history/                 # Per-run JSONL tool ledger logs (gitignored)
 |   |-- memory/                  # Optional workspace-specific Markdown notes (gitignored)
+|   |-- orchestrator.heartbeat   # Live orchestrator heartbeat checked by AHK (gitignored)
 |   |-- routines/                # Saved manual task routines (gitignored)
 |   `-- session.json             # Turn, first_run, error counters, context (runtime)
+|-- tests/                       # Unit test suite (12 modules; unittest discover -s tests)
 |-- workspace/                   # Sandboxed root directory accessible to the AI
-|-- launch_agent.bat             # Auto-detects AHK v2 & Python and starts both (--fresh option)
+|-- ahk_python_runner.ps1        # Starts and stops AHK v2 and Python together
+|-- launch_agent.bat             # Auto-detects AHK v2 & Python and launches CLI or --gui
 |-- local_paths.bat              # Optional gitignored overrides for custom AHK_EXE / PY_EXE
-|-- requirements.txt
-`-- setup_tree.bat               # Referenced by older setup notes; not included in this checkout
+`-- requirements.txt             # Optional .docx / .pdf dependencies (commented out)
 ```
 
 ## Prerequisites
@@ -104,10 +108,7 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 ## Setup
 
 1. **Clone this repository** anywhere on Windows.
-2. **Install Python dependencies** (if any are listed in `requirements.txt`):
-   ```bat
-   pip install -r requirements.txt
-   ```
+2. **Python dependencies (optional):** Core NoKeyAgent uses only the Python 3.10+ standard library; no `pip install` is required. To let `read_file` extract text from `.docx` or `.pdf` files, install the optional packages noted in `requirements.txt` (`python-docx>=1.1.0`, `pypdf>=4.0.0`).
 3. **Custom install paths (optional):** `launch_agent.bat` automatically checks `PATH` and standard AutoHotkey v2 / Python install locations. If yours live somewhere custom, create a gitignored `local_paths.bat` next to `launch_agent.bat`:
    ```bat
    set "AHK_EXE=D:\Tools\AutoHotkey\v2\AutoHotkey64.exe"
@@ -155,6 +156,8 @@ Hover over the target browser window and press `Ctrl+Alt+C` at each step. Toolti
 
 1. **Step 1 — Chat input box:** Hover over the prompt input box and press `Ctrl+Alt+C`. Saves `chat_hwnd`, `chat_window_title_hint`, `chat_input_x`, and `chat_input_y`.
 2. **Step 2 — Idle Stop/Send pixel:** Make sure the model is **idle**, hover over the Stop/Send button area, and press `Ctrl+Alt+C`. Saves `stop_btn_x`, `stop_btn_y`, and `stop_btn_idle_color`, finishing calibration (**2/2**) and preserving any `copy_btn_x`/`copy_btn_y` configured for `click` mode.
+
+> **Using `copy_mode: "click"`?** `Ctrl+Alt+C` only captures Steps 1–2. Set `copy_btn_x` and `copy_btn_y` manually in `config\settings.json` (under `ahk`) or `state\ahk_calibration.json`.
 
 Recalibrating over a new browser window automatically overwrites `state\ahk_calibration.json` and reloads the config. Run `launch_agent.bat --fresh` (or delete `state\session.json`) when switching to a brand-new chat thread.
 
@@ -222,7 +225,7 @@ Up to `max_tool_calls_per_turn` calls (default `15`) run sequentially per turn:
 
 ## Configuration (`config\settings.json`)
 
-All paths default to relative values resolved against the repository root (`"."`, `"workspace"`, `"ipc"`, `"state"`, `"logs/agent.log"`), while absolute overrides remain supported.
+All paths default to relative values resolved against the repository root (`"."`, `"workspace"`, `"ipc"`, `"state"`, `"logs/agent.log"`), while absolute overrides remain supported. Below is an excerpt of the key sections (see `config\settings.json` for `limits`, `enter`, `permissions`, `history`, and `memory`):
 
 ```json
 {
@@ -253,7 +256,7 @@ All paths default to relative values resolved against the repository root (`"."`
     "clip_wait_sec": 3.0,
     "paste_settle_ms": 150,
     "click_settle_ms": 120,
-    "quit_ahk_on_finish": false
+    "quit_ahk_on_finish": true
   }
 }
 ```
@@ -308,10 +311,10 @@ Checks Python version (`3.10+`), `config\settings.json` schema, repo-relative pa
 }
 ```
 
-- **`auto` (default, matches v0.1 behavior):** Allows all tools inside the workspace with zero prompts.
-- **`guarded` (recommended preset):** Auto-allows `list_dir` and `read_file`; prompts inline in the console before `write_file` (path, new vs overwrite, line count), `replace_in_file` (path and unified diff), and `run_command` (command, shell, cwd, timeout).
-- **`read_only`:** Auto-allows `list_dir` and `read_file`; denies `write_file`, `replace_in_file`, and `run_command` without crashing or tripping the error circuit breaker.
-- **Per-tool `overrides`:** Optional map of tool name (`list_dir`, `read_file`, `write_file`, `replace_in_file`, `run_command`) to `"allow"`, `"ask"`, or `"deny"`.
+- **`auto` (default for backward compatibility; use `guarded` for everyday runs):** Allows all tools inside the workspace with zero prompts.
+- **`guarded` (recommended preset):** Auto-allows `list_dir`, `search_files`, and `read_file`; prompts inline in the console before `write_file` (path, new vs overwrite, line count), `replace_in_file` (path and unified diff), and `run_command` (command, shell, cwd, timeout).
+- **`read_only`:** Auto-allows `list_dir`, `search_files`, and `read_file`; denies `write_file`, `replace_in_file`, and `run_command` without crashing or tripping the error circuit breaker.
+- **Per-tool `overrides`:** Optional map of tool name (`list_dir`, `search_files`, `read_file`, `write_file`, `replace_in_file`, `run_command`) to `"allow"`, `"ask"`, or `"deny"`.
 - **Approval prompt keys:** `[y]` approve once, `[a]` allow this tool for the current session, `[n]` deny (optional one-line reason sent back to the model), `[v]` view full preview/diff, `[q]` abort cleanly to `exit`. User and policy denials do **not** count toward `max_consecutive_errors`.
 
 ### Workflows (`--workflow ask|plan|do`)
@@ -413,7 +416,7 @@ The included `.gitignore` excludes local session state, window handles, logs, ru
 
 ## Safety Notes
 
-This tool executes real `cmd` / `powershell` commands on your machine inside `workspace/`.
+This tool executes real `cmd` / `powershell` commands on your machine with working directory forced to `workspace/` (or your `--workspace` folder).
 
 - Keep `launch_agent.bat`, `ahk/`, `config/`, and `core/` **outside** `workspace/` so the model cannot modify its own orchestrator or guardrails.
 - Although file tools enforce `WorkspaceSandbox`, commands invoked via `run_command` still run with your Windows user privileges. Only run tasks you trust and review `logs\agent.log` after runs.
