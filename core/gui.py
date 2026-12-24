@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -36,9 +37,12 @@ from core.routines import (
 )
 from core.profiles import (
     ProfileError,
+    VALID_KEY_REPEAT_KEYS,
+    VALID_HOTKEY_SPECIAL_KEYS,
     VALID_SEND_METHODS,
     VALID_STOP_DETECT_MODES,
     calibration_completeness,
+    default_new_model_template,
     delete_or_reset_model,
     export_runtime_config,
     extract_click_points,
@@ -106,6 +110,206 @@ HEALTH_BADGE_STYLES: dict[str, tuple[str, str, str]] = {
     "needs_attention": ("NEEDS ATTENTION", "#a71d2a", "#ffffff"),
     "unknown": ("UNKNOWN", "#5f6368", "#ffffff"),
 }
+
+STOP_DETECT_MODE_KEY_TO_LABEL: dict[str, str] = {
+    "match_idle": "Wait until Stop/Send pixel matches idle color",
+    "not_active": "Wait until active generating color disappears",
+    "fixed_delay": "Wait a fixed delay",
+}
+STOP_DETECT_MODE_LABEL_TO_KEY: dict[str, str] = {
+    v: k for k, v in STOP_DETECT_MODE_KEY_TO_LABEL.items()
+}
+
+SEND_METHOD_KEY_TO_LABEL: dict[str, str] = {
+    "enter": "Enter",
+    "ctrl_enter": "Ctrl+Enter",
+}
+SEND_METHOD_LABEL_TO_KEY: dict[str, str] = {
+    v: k for k, v in SEND_METHOD_KEY_TO_LABEL.items()
+}
+
+HOTKEY_KEY_CHOICES: tuple[str, ...] = (
+    tuple(chr(c) for c in range(ord("a"), ord("z") + 1)) + tuple(VALID_HOTKEY_SPECIAL_KEYS)
+)
+
+ROUTINE_ACTIVE_MODEL_LABEL = "(Use currently active model)"
+
+
+def slugify_step_id(label: str, existing_ids: set[str] | None = None) -> str:
+    """Generate a unique lowercase slug ID for a click_point step."""
+    raw = re.sub(r"[^a-z0-9]+", "_", (label or "").strip().lower()).strip("_")
+    base = raw or "click_point"
+    if not base[0].isalnum():
+        base = f"pt_{base}"
+    used = set(existing_ids or ())
+    if base not in used:
+        return base
+    idx = 2
+    while f"{base}_{idx}" in used:
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def format_copy_step_label(step: dict[str, Any], index: int | None = None) -> str:
+    """Format one copy_steps entry for the visual step builder list."""
+    prefix = f"{index}. " if index is not None else ""
+    stype = str(step.get("type", "")).strip().lower()
+    if stype == "click_point":
+        lbl = str(step.get("label") or step.get("id") or "Click point")
+        return f"{prefix}Click point: \"{lbl}\""
+    if stype == "wait":
+        ms = int(step.get("duration_ms", 0) or 0)
+        return f"{prefix}Wait {ms} ms"
+    if stype in ("key_repeat", "hotkey"):
+        mod_map = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt"}
+        raw_mods = {str(m).strip().lower() for m in (step.get("modifiers") or [])}
+        mods = [mod_map[k] for k in ("ctrl", "shift", "alt") if k in raw_mods]
+        raw_key = str(step.get("key", ""))
+        disp_key = raw_key.upper() if len(raw_key) == 1 and raw_key.isalpha() else raw_key
+        combo = "+".join([*mods, disp_key]) if disp_key else "(none)"
+        if stype == "key_repeat":
+            cnt = int(step.get("count", 1) or 1)
+            delay = int(step.get("step_delay_ms", 120) or 0)
+            return f"{prefix}Key repeat: {combo} x{cnt} ({delay}ms)"
+        return f"{prefix}Hotkey: {combo}"
+    return f"{prefix}{stype or 'Unknown step'}"
+
+
+def format_model_choice_label(model: dict[str, Any]) -> str:
+    """Return a user-friendly dropdown label for a model template."""
+    mid = str(model.get("model_id", "")).strip()
+    disp = str(model.get("display_name") or mid).strip()
+    if model.get("is_builtin") and model.get("has_user_override"):
+        tag = "built-in, modified"
+    elif model.get("is_builtin"):
+        tag = "built-in"
+    else:
+        tag = "custom"
+    return f"{disp} [{mid}] ({tag})"
+
+
+def format_calibration_badge(cal_info: dict[str, Any], health: str = "") -> tuple[str, str, str]:
+    """Return (badge_text, bg_color, fg_color) for per-model calibration status."""
+    h = (health or "").strip().lower()
+    if h == "window_missing":
+        return "Window Missing", "#c82333", "#ffffff"
+    comp = cal_info.get("completeness") or {
+        "complete": False,
+        "missing_labels": [],
+        "completed_steps": 0,
+        "total_steps": 2,
+    }
+    done = int(comp.get("completed_steps", 0) or 0)
+    total = int(comp.get("total_steps", 2) or 2)
+    missing = [str(m) for m in (comp.get("missing_labels") or [])]
+    if cal_info.get("calibrated"):
+        return f"Ready ({done}/{total})", "#1e7e34", "#ffffff"
+    if missing:
+        return f"Needs Calibration (missing: {', '.join(missing)})", "#c77700", "#ffffff"
+    if cal_info.get("warnings"):
+        return "Needs Calibration (warning)", "#a71d2a", "#ffffff"
+    return f"Needs Calibration ({done}/{total})", "#c77700", "#ffffff"
+
+
+def build_calibration_guide_text(cal_info: dict[str, Any]) -> str:
+    """Build dynamic plain-English calibration instructions from the model's click_point steps."""
+    comp = cal_info.get("completeness") or {"total_steps": 2}
+    click_points = cal_info.get("click_points") or []
+    total_n = int(comp.get("total_steps", 2 + len(click_points)) or 2)
+    lines = [
+        "1. Make sure ahk\\bridge.ahk is running and your browser chat tab is open and visible.",
+        f"2. Step 1/{total_n} (Chat Input): Hover over the prompt input box and press Ctrl+Alt+C.",
+        f"3. Step 2/{total_n} (Stop/Send Pixel): Ensure the model is IDLE, hover over the Stop/Send icon/button,",
+        "   and press Ctrl+Alt+C again to save coordinates and idle pixel color.",
+    ]
+    next_num = 4
+    for idx, cp in enumerate(click_points, start=3):
+        lbl = str(cp.get("label") or cp.get("id") or f"Point {idx}")
+        lines.append(
+            f"{next_num}. Step {idx}/{total_n} ({lbl}): Hover over \"{lbl}\" and press Ctrl+Alt+C."
+        )
+        next_num += 1
+    lines.append(
+        f"{next_num}. Click Refresh below to confirm all {total_n}/{total_n} points are saved."
+    )
+    lines.append(
+        f"{next_num + 1}. Window matching: The bridge prefers the saved window handle (hwnd) and falls back to"
+    )
+    lines.append(
+        "   the Window Title Hint after reopening the browser. Recalibrate when resizing/moving the window"
+    )
+    lines.append(
+        "   or changing models/sites — you do not need to recalibrate for every new tab."
+    )
+    if click_points:
+        lines.append(
+            f"{next_num + 2}. Click-point tips: For a Scroll-to-Bottom spot, clicking harmless whitespace inside"
+        )
+        lines.append(
+            "   the button area is safe when the chat is already scrolled down. Note that fixed-coordinate"
+        )
+        lines.append(
+            "   Copy button clicks can miss on very short Turn-1 replies where the button sits higher up."
+        )
+        run_num = next_num + 3
+    else:
+        run_num = next_num + 2
+    lines.append(
+        f"{run_num}. Starting a run: When calibrated, clicking Start automatically triggers the run (no manual"
+    )
+    lines.append(
+        "   hotkey needed). Use Ctrl+Alt+S as a manual trigger/resume, and Ctrl+Alt+M as a manual clipboard rescue."
+    )
+    return "\n".join(lines)
+
+
+def build_ui_navigation_guide_text() -> str:
+    """Return plain-English walkthrough text for discovering a model's copy_steps."""
+    return "\n".join(
+        [
+            "How to Find Copy Steps for Any AI Chat Site",
+            "",
+            "1. Keyboard Navigation (Shift+Tab / Tab + Enter)",
+            "   - Click inside the chat input box where you normally type prompts.",
+            "   - Press Shift+Tab (or Tab) one press at a time and count how many presses it takes",
+            "     until the Copy button on the latest reply highlights.",
+            "   - Press Enter to confirm it copies the reply to your clipboard.",
+            "   - Add: Key Repeat (Shift+Tab x N) -> Hotkey (Enter).",
+            "",
+            "2. Built-in Copy Shortcut (e.g., Duck.ai)",
+            "   - Some sites copy the latest reply with a keyboard shortcut such as Ctrl+Shift+C.",
+            "   - Enable 'Click chat input box before copying' so the site receives the shortcut instead",
+            "     of the browser opening DevTools.",
+            "   - Add: Hotkey (Ctrl+Shift+C) and verify with the Test Copy button.",
+            "",
+            "3. Universal Click Fallback (ChatGPT / Copilot)",
+            "   - Sites where keyboard focus shifts unpredictably work best with clicks:",
+            "     Step 1: Click point 'Scroll to bottom button'",
+            "     Step 2: Wait 2000 ms",
+            "     Step 3: Click point 'Copy button'",
+            "   - After saving, run Ctrl+Alt+C to record those spots on screen.",
+            "",
+            "4. Combining Steps",
+            "   - You can mix clicks, waits, key repeats, and hotkeys in any order — for example:",
+            "     Scroll to bottom -> Wait 1000 ms -> Shift+Tab x2 -> Enter.",
+        ]
+    )
+
+
+def format_test_copy_result(result: dict[str, Any]) -> tuple[bool, str]:
+    """Format a test_copy_result payload with preview text or troubleshooting hint."""
+    if result.get("ok"):
+        chars = int(result.get("char_count", 0) or 0)
+        preview = str(result.get("preview", "") or "")
+        if len(preview) > 300:
+            preview = preview[:297] + "..."
+        return True, f"Test Copy OK ({chars} chars):\n{preview}"
+    err = str(result.get("error", "unknown error") or "unknown error")
+    hint = (
+        "Hint: Try adjusting the Tab count, make sure the chat window is focused so shortcuts like "
+        "Duck.ai Ctrl+Shift+C are intercepted by the site (not DevTools), or re-run Ctrl+Alt+C."
+    )
+    return False, f"Test Copy FAILED: {err}\n{hint}"
 
 
 def _resolve_path_from_base(value: str, base_dir: Path) -> Path:
@@ -562,12 +766,21 @@ class GuiController:
         )
         return out_path, cmd_id
 
+    def persist_active_model(self, model_id: str) -> Path:
+        clean_id = normalize_profile_name(model_id)
+        self.settings["profile"] = clean_id
+        settings_path = self.repo_root / "config" / "settings.json"
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(settings_path, self.settings)
+        return settings_path
+
     def set_active_model(
         self,
         model_id: str,
         *,
         export_runtime: bool = True,
         notify_bridge: bool = False,
+        persist_settings: bool = False,
     ) -> str:
         clean_id = normalize_profile_name(model_id)
         load_model(
@@ -576,6 +789,8 @@ class GuiController:
             state_dir=self.paths["state_dir"],
         )
         self.active_model_id = clean_id
+        if persist_settings:
+            self.persist_active_model(clean_id)
         if export_runtime:
             self.export_runtime_config_for(clean_id)
         if notify_bridge:
@@ -1948,16 +2163,25 @@ class NoKeyAgentGUI:
         self._queue_paused_reason: str = ""
 
         self._models_by_id: dict[str, dict[str, Any]] = {}
-        self.settings_model_var = tk.StringVar(value=self.active_model_id or "")
+        self._model_label_to_id: dict[str, str] = {}
+        self._model_id_to_label: dict[str, str] = {}
+        self._editing_copy_steps: list[dict[str, Any]] = []
+        self._settings_loading: bool = False
+        self._settings_dirty: bool = False
+        self._settings_click_points_changed: bool = False
+        self._selected_settings_model_id: str = self.active_model_id or ""
+        self.settings_model_var = tk.StringVar(value="")
         self.settings_display_name_var = tk.StringVar(value="")
         self.settings_title_hint_var = tk.StringVar(value="")
-        self.settings_stop_mode_var = tk.StringVar(value="match_idle")
-        self.settings_send_method_var = tk.StringVar(value="enter")
+        self.settings_stop_mode_var = tk.StringVar(value=STOP_DETECT_MODE_KEY_TO_LABEL["match_idle"])
+        self.settings_send_method_var = tk.StringVar(value=SEND_METHOD_KEY_TO_LABEL["enter"])
         self.settings_focus_input_var = tk.BooleanVar(value=True)
         self.settings_meta_var = tk.StringVar(value="")
+        self.settings_dirty_var = tk.StringVar(value="")
         self.settings_cal_status_var = tk.StringVar(value="")
         self.settings_test_copy_var = tk.StringVar(value="Test Copy: not run yet.")
         self._pending_test_copy_cmd_id: int | None = None
+        self._last_health_state: str = "unknown"
 
         self.status_msg_var = tk.StringVar(value="Ready. Enter a task and click Start.")
 
@@ -2109,6 +2333,16 @@ class NoKeyAgentGUI:
         ttk.Label(meta, textvariable=self.active_mode_var).pack(side=tk.LEFT, padx=(4, 12))
         ttk.Label(meta, text="Queue:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         ttk.Label(meta, textvariable=self.queue_progress_var).pack(side=tk.LEFT, padx=(4, 12))
+        self.live_cal_badge = tk.Label(
+            meta,
+            text="Needs Calibration",
+            bg="#5f6368",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        self.live_cal_badge.pack(side=tk.RIGHT)
 
         meta_ws = ttk.Frame(live)
         meta_ws.grid(row=1, column=0, sticky="ew", pady=(0, 6))
@@ -2365,13 +2599,35 @@ class NoKeyAgentGUI:
         self.delete_routine_btn.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(rt_btns, text="Refresh", command=self._refresh_routines_tab).pack(side=tk.LEFT)
 
-        # --- Tab 4: Settings ---
-        settings_tab = ttk.Frame(self.notebook, padding=8)
-        settings_tab.columnconfigure(0, weight=1)
-        settings_tab.rowconfigure(2, weight=1)
-        self.notebook.add(settings_tab, text="Settings")
+        # --- Tab 4: Settings (Scrollable Model & Navigation Editor) ---
+        settings_tab_outer = ttk.Frame(self.notebook)
+        settings_tab_outer.columnconfigure(0, weight=1)
+        settings_tab_outer.rowconfigure(0, weight=1)
+        self.notebook.add(settings_tab_outer, text="Settings")
 
-        model_frame = ttk.LabelFrame(settings_tab, text="Active Model & Override", padding=8)
+        settings_canvas = tk.Canvas(settings_tab_outer, highlightthickness=0, borderwidth=0)
+        settings_vscroll = ttk.Scrollbar(
+            settings_tab_outer, orient=tk.VERTICAL, command=settings_canvas.yview
+        )
+        settings_canvas.configure(yscrollcommand=settings_vscroll.set)
+        settings_canvas.grid(row=0, column=0, sticky="nsew")
+        settings_vscroll.grid(row=0, column=1, sticky="ns")
+
+        settings_tab = ttk.Frame(settings_canvas, padding=8)
+        settings_tab.columnconfigure(0, weight=1)
+        settings_canvas_win = settings_canvas.create_window(
+            (0, 0), window=settings_tab, anchor="nw"
+        )
+        settings_tab.bind(
+            "<Configure>",
+            lambda _e: settings_canvas.configure(scrollregion=settings_canvas.bbox("all")),
+        )
+        settings_canvas.bind(
+            "<Configure>",
+            lambda e: settings_canvas.itemconfigure(settings_canvas_win, width=e.width),
+        )
+
+        model_frame = ttk.LabelFrame(settings_tab, text="Model & Navigation", padding=8)
         model_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         model_frame.columnconfigure(1, weight=1)
 
@@ -2381,28 +2637,50 @@ class NoKeyAgentGUI:
             textvariable=self.settings_model_var,
             values=[],
             state="readonly",
-            width=26,
+            width=34,
         )
-        self.settings_model_cb.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        self.settings_model_cb.grid(row=0, column=1, sticky="ew", padx=(0, 8))
         self.settings_model_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_settings_model_changed())
 
         self.settings_apply_btn = ttk.Button(
             model_frame, text="Apply & Reload Bridge", command=self._on_settings_apply_reload
         )
         self.settings_apply_btn.grid(row=0, column=2, padx=(0, 6))
+        self.settings_new_model_btn = ttk.Button(
+            model_frame, text="New Model...", command=self._on_settings_new_model
+        )
+        self.settings_new_model_btn.grid(row=0, column=3, padx=(0, 6))
         self.settings_test_copy_btn = ttk.Button(
             model_frame, text="Test Copy", command=self._on_settings_test_copy
         )
-        self.settings_test_copy_btn.grid(row=0, column=3, padx=(0, 6))
-        ttk.Button(model_frame, text="Refresh", command=self._refresh_settings_tab).grid(row=0, column=4)
+        self.settings_test_copy_btn.grid(row=0, column=4, padx=(0, 6))
+        ttk.Button(model_frame, text="Refresh", command=self._refresh_settings_tab).grid(row=0, column=5)
 
+        status_strip = ttk.Frame(model_frame)
+        status_strip.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(6, 0))
+        self.settings_cal_badge = tk.Label(
+            status_strip,
+            text="Needs Calibration",
+            bg="#5f6368",
+            fg="#ffffff",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        self.settings_cal_badge.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(
+            status_strip,
+            textvariable=self.settings_dirty_var,
+            foreground="#b45309",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(
             model_frame,
             textvariable=self.settings_meta_var,
             foreground="#444444",
             wraplength=920,
             justify=tk.LEFT,
-        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        ).grid(row=2, column=0, columnspan=6, sticky="w", pady=(4, 0))
 
         tpl_frame = ttk.LabelFrame(settings_tab, text="Model Template Fields", padding=8)
         tpl_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -2410,56 +2688,100 @@ class NoKeyAgentGUI:
         tpl_frame.columnconfigure(3, weight=1)
 
         ttk.Label(tpl_frame, text="Display Name:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=(0, 4))
-        ttk.Entry(tpl_frame, textvariable=self.settings_display_name_var).grid(
-            row=0, column=1, sticky="ew", padx=(0, 12), pady=(0, 4)
-        )
+        disp_entry = ttk.Entry(tpl_frame, textvariable=self.settings_display_name_var)
+        disp_entry.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=(0, 4))
+        disp_entry.bind("<KeyRelease>", lambda _e: self._mark_settings_dirty())
         ttk.Label(tpl_frame, text="Window Title Hint:").grid(row=0, column=2, sticky="w", padx=(0, 6), pady=(0, 4))
-        ttk.Entry(tpl_frame, textvariable=self.settings_title_hint_var).grid(
-            row=0, column=3, sticky="ew", pady=(0, 4)
-        )
+        hint_entry = ttk.Entry(tpl_frame, textvariable=self.settings_title_hint_var)
+        hint_entry.grid(row=0, column=3, sticky="ew", pady=(0, 4))
+        hint_entry.bind("<KeyRelease>", lambda _e: self._mark_settings_dirty())
 
         ttk.Label(tpl_frame, text="Stop Detect Mode:").grid(row=1, column=0, sticky="w", padx=(0, 6))
-        ttk.Combobox(
+        stop_cb = ttk.Combobox(
             tpl_frame,
             textvariable=self.settings_stop_mode_var,
-            values=sorted(VALID_STOP_DETECT_MODES),
+            values=[STOP_DETECT_MODE_KEY_TO_LABEL[k] for k in sorted(VALID_STOP_DETECT_MODES)],
             state="readonly",
-            width=16,
-        ).grid(row=1, column=1, sticky="w", padx=(0, 12))
+            width=42,
+        )
+        stop_cb.grid(row=1, column=1, sticky="w", padx=(0, 12))
+        stop_cb.bind("<<ComboboxSelected>>", lambda _e: self._mark_settings_dirty())
         ttk.Label(tpl_frame, text="Send Method:").grid(row=1, column=2, sticky="w", padx=(0, 6))
-        ttk.Combobox(
+        send_cb = ttk.Combobox(
             tpl_frame,
             textvariable=self.settings_send_method_var,
-            values=sorted(VALID_SEND_METHODS),
+            values=[SEND_METHOD_KEY_TO_LABEL[k] for k in sorted(VALID_SEND_METHODS)],
             state="readonly",
-            width=14,
-        ).grid(row=1, column=3, sticky="w")
+            width=16,
+        )
+        send_cb.grid(row=1, column=3, sticky="w")
+        send_cb.bind("<<ComboboxSelected>>", lambda _e: self._mark_settings_dirty())
 
         ttk.Checkbutton(
             tpl_frame,
             text="Focus chat input box before executing copy steps",
             variable=self.settings_focus_input_var,
+            command=self._mark_settings_dirty,
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         steps_frame = ttk.LabelFrame(
             settings_tab,
-            text="Copy Steps JSON (click_point / wait / key_repeat / hotkey)",
+            text="Copy Steps Pipeline (visual builder)",
             padding=8,
         )
         steps_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
         steps_frame.columnconfigure(0, weight=1)
-        steps_frame.rowconfigure(0, weight=1)
 
-        self.settings_copy_steps_text = tk.Text(steps_frame, height=9, wrap=tk.NONE, font=("Consolas", 9))
-        steps_scroll = ttk.Scrollbar(steps_frame, orient=tk.VERTICAL, command=self.settings_copy_steps_text.yview)
+        list_row = ttk.Frame(steps_frame)
+        list_row.grid(row=0, column=0, sticky="ew")
+        list_row.columnconfigure(0, weight=1)
+        self.settings_steps_listbox = tk.Listbox(list_row, height=7, font=("Segoe UI", 9), activestyle="none")
+        lb_scroll = ttk.Scrollbar(list_row, orient=tk.VERTICAL, command=self.settings_steps_listbox.yview)
+        self.settings_steps_listbox.configure(yscrollcommand=lb_scroll.set)
+        self.settings_steps_listbox.grid(row=0, column=0, sticky="ew")
+        lb_scroll.grid(row=0, column=1, sticky="ns")
+        self.settings_steps_listbox.bind("<Double-Button-1>", lambda _e: self._on_step_edit())
+
+        step_btns = ttk.Frame(steps_frame)
+        step_btns.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        ttk.Button(step_btns, text="Add Step...", command=self._on_step_add).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(step_btns, text="Edit Step...", command=self._on_step_edit).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(step_btns, text="Remove", command=self._on_step_remove).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(step_btns, text="Move Up", command=lambda: self._on_step_move(-1)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(step_btns, text="Move Down", command=lambda: self._on_step_move(1)).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(
+            step_btns, text="How to Find Copy Steps...", command=self._on_open_navigation_guide
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        self._show_advanced_json_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            step_btns,
+            text="Advanced JSON",
+            variable=self._show_advanced_json_var,
+            command=self._on_toggle_advanced_json,
+        ).pack(side=tk.RIGHT)
+
+        self.settings_json_container = ttk.Frame(steps_frame)
+        self.settings_json_container.columnconfigure(0, weight=1)
+        self.settings_copy_steps_text = tk.Text(
+            self.settings_json_container, height=8, wrap=tk.NONE, font=("Consolas", 9)
+        )
+        steps_scroll = ttk.Scrollbar(
+            self.settings_json_container, orient=tk.VERTICAL, command=self.settings_copy_steps_text.yview
+        )
         self.settings_copy_steps_text.configure(yscrollcommand=steps_scroll.set)
-        self.settings_copy_steps_text.grid(row=0, column=0, sticky="nsew")
+        self.settings_copy_steps_text.grid(row=0, column=0, sticky="ew")
         steps_scroll.grid(row=0, column=1, sticky="ns")
+        ttk.Button(
+            self.settings_json_container,
+            text="Apply JSON to Visual Steps",
+            command=self._on_apply_json_to_steps,
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         settings_btns = ttk.Frame(settings_tab)
         settings_btns.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         self.settings_save_btn = ttk.Button(
-            settings_btns, text="Save Override", command=self._on_settings_save_override
+            settings_btns, text="Save Changes", command=self._on_settings_save_override
         )
         self.settings_save_btn.pack(side=tk.LEFT, padx=(0, 6))
         self.settings_reset_btn = ttk.Button(
@@ -2533,7 +2855,9 @@ class NoKeyAgentGUI:
 
     def _refresh_health_badge(self) -> None:
         info = self.controller.read_health_badge()
+        self._last_health_state = str(info.get("health", "unknown") or "unknown")
         self._set_health_badge(info["health"], info["detail"])
+        self._refresh_calibration_badges()
 
     def _browse_workspace(self) -> None:
         chosen = self.filedialog.askdirectory(
@@ -2627,8 +2951,8 @@ class NoKeyAgentGUI:
         self.active_mode_var.set(effective_mode_label(wf, preset, skill))
         self.state_var.set(State.ENTER.value)
         self.turn_var.set(str(machine.session.get("turn", 0)))
-        self.status_msg_var.set("Running... focus chat window and press Ctrl+Alt+S.")
-        self._set_plan_text("Waiting for trigger (Ctrl+Alt+S in target window, or Ctrl+Alt+M for manual capture)...")
+        self.status_msg_var.set("Running... auto-triggering chat window (Ctrl+Alt+S to manually trigger/resume).")
+        self._set_plan_text("Auto-triggering run in calibrated chat window (Ctrl+Alt+S for manual trigger/resume, Ctrl+Alt+M for manual clipboard rescue)...")
         self._set_running_ui(True)
         self._append_log("INFO", f"Saved task to {self.controller.paths['task_path']} and started run.")
 
@@ -2782,15 +3106,9 @@ class NoKeyAgentGUI:
                 res = self.controller.read_test_copy_result(self._pending_test_copy_cmd_id)
                 if res is not None:
                     self._pending_test_copy_cmd_id = None
-                    if res.get("ok"):
-                        preview = str(res.get("preview", "") or "").replace("\n", " ")
-                        if len(preview) > 140:
-                            preview = preview[:137] + "..."
-                        msg = f"Test Copy OK ({res.get('char_count', 0)} chars): {preview}"
-                    else:
-                        msg = f"Test Copy FAILED: {res.get('error', 'unknown error')}"
+                    ok, msg = format_test_copy_result(res)
                     self.settings_test_copy_var.set(msg)
-                    self._append_log("INFO" if res.get("ok") else "WARN", msg)
+                    self._append_log("INFO" if ok else "WARN", msg)
         self._health_job = self.root.after(2000, self._poll_health_idle)
 
     # ---------- Task Queue panel ----------
@@ -3272,7 +3590,7 @@ class NoKeyAgentGUI:
         self.state_var.set(State.ENTER.value)
         self.turn_var.set(str(machine.session.get("turn", 0)))
         self.status_msg_var.set(f"Running routine '{loaded.name}' ({loaded.preset}, model={eff_model})...")
-        self._set_plan_text(f"Routine '{loaded.name}' started. Waiting for trigger (Ctrl+Alt+S)...")
+        self._set_plan_text(f"Routine '{loaded.name}' started. Auto-triggering when calibrated (Ctrl+Alt+S for manual trigger/resume, Ctrl+Alt+M for manual clipboard rescue)...")
         self._set_running_ui(True)
         self.notebook.select(0)
         self._append_log(
@@ -3287,14 +3605,14 @@ class NoKeyAgentGUI:
         ttk = self.ttk
         win = tk.Toplevel(self.root)
         win.title("Save Routine")
-        win.geometry("540x360")
+        win.geometry("540x390")
         win.transient(self.root)
         win.grab_set()
 
         frame = ttk.Frame(win, padding=10)
         frame.pack(fill=tk.BOTH, expand=True)
         frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(3, weight=1)
+        frame.rowconfigure(4, weight=1)
 
         name_var = tk.StringVar(value="")
         desc_var = tk.StringVar(value="")
@@ -3305,32 +3623,52 @@ class NoKeyAgentGUI:
         skill_name = skill.name if skill is not None else None
         mem_var = tk.BooleanVar(value=bool(self.use_memory_var.get()))
 
+        try:
+            available_models = self.controller.list_available_models()
+        except Exception:
+            available_models = []
+        label_to_id: dict[str, str] = {ROUTINE_ACTIVE_MODEL_LABEL: ""}
+        model_choices = [ROUTINE_ACTIVE_MODEL_LABEL]
+        for m in sorted(available_models, key=lambda x: str(x.get("model_id", ""))):
+            lbl = format_model_choice_label(m)
+            label_to_id[lbl] = str(m["model_id"])
+            model_choices.append(lbl)
+        model_var = tk.StringVar(value=ROUTINE_ACTIVE_MODEL_LABEL)
+
         ttk.Label(frame, text="Name (a-z, 0-9, _ -):").grid(row=0, column=0, sticky="w", pady=(0, 6))
         ttk.Entry(frame, textvariable=name_var).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
 
         ttk.Label(frame, text="Description:").grid(row=1, column=0, sticky="w", pady=(0, 6))
         ttk.Entry(frame, textvariable=desc_var).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
 
-        model_val = self.active_model_id or ""
+        ttk.Label(frame, text="Model:").grid(row=2, column=0, sticky="w", pady=(0, 6))
+        ttk.Combobox(
+            frame,
+            textvariable=model_var,
+            values=model_choices,
+            state="readonly",
+        ).grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
+
         meta_line = (
             f"Workflow: {wf} | Preset: {preset} | Skill: {skill_name or '(none)'} "
-            f"| Model: {model_val or '(active default)'} | Workspace: {ws_raw or '(default)'}"
+            f"| Workspace: {ws_raw or '(default)'}"
         )
         ttk.Label(frame, text=meta_line, wraplength=500, foreground="#444444").grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(0, 6)
+            row=3, column=0, columnspan=2, sticky="w", pady=(0, 6)
         )
 
         task_box = tk.Text(frame, height=8, wrap=tk.WORD, font=("Segoe UI", 9))
-        task_box.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(0, 6))
+        task_box.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(0, 6))
         current_task = self.task_text.get("1.0", tk.END).strip()
         if current_task:
             task_box.insert("1.0", current_task)
 
         ttk.Checkbutton(frame, text="Include project memory when run", variable=mem_var).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(0, 8)
+            row=5, column=0, columnspan=2, sticky="w", pady=(0, 8)
         )
 
         def _do_save() -> None:
+            chosen_model = label_to_id.get(model_var.get().strip(), "")
             routine_obj = Routine(
                 name=name_var.get().strip(),
                 workspace=ws_raw,
@@ -3340,7 +3678,7 @@ class NoKeyAgentGUI:
                 task_template=task_box.get("1.0", tk.END).strip(),
                 description=desc_var.get().strip(),
                 use_memory=bool(mem_var.get()),
-                model=model_val,
+                model=chosen_model,
             )
             try:
                 path = self.controller.save_saved_routine(routine_obj)
@@ -3352,7 +3690,7 @@ class NoKeyAgentGUI:
             win.destroy()
 
         btns = ttk.Frame(frame)
-        btns.grid(row=5, column=0, columnspan=2, sticky="e")
+        btns.grid(row=6, column=0, columnspan=2, sticky="e")
         ttk.Button(btns, text="Save", command=_do_save).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(btns, text="Cancel", command=win.destroy).pack(side=tk.LEFT)
 
@@ -3373,9 +3711,344 @@ class NoKeyAgentGUI:
 
     # ---------- Settings tab ----------
 
-    def _refresh_settings_tab(self) -> None:
+    def _selected_settings_model_id_resolved(self) -> str:
+        label = self.settings_model_var.get().strip()
+        if label in self._model_label_to_id:
+            return self._model_label_to_id[label]
+        if label in self._models_by_id:
+            return label
+        return self._selected_settings_model_id or self.active_model_id or ""
+
+    def _mark_settings_dirty(self, *, click_points_changed: bool = False) -> None:
+        if self._settings_loading:
+            return
+        self._settings_dirty = True
+        if click_points_changed:
+            self._settings_click_points_changed = True
+        self.settings_dirty_var.set("Unsaved changes")
+
+    def _clear_settings_dirty(self) -> None:
+        self._settings_dirty = False
+        self._settings_click_points_changed = False
+        self.settings_dirty_var.set("")
+
+    def _refresh_calibration_badges(self) -> None:
+        model_id = self.active_model_id or self._selected_settings_model_id_resolved()
+        if not model_id:
+            return
+        try:
+            cal = self.controller.read_calibration_info(model_id)
+        except Exception:
+            return
+        badge_txt, bg, fg = format_calibration_badge(cal, health=self._last_health_state)
+        if hasattr(self, "live_cal_badge"):
+            self.live_cal_badge.configure(text=badge_txt, bg=bg, fg=fg)
+        sel_id = self._selected_settings_model_id_resolved()
+        if hasattr(self, "settings_cal_badge"):
+            sel_cal = cal if sel_id == model_id else self.controller.read_calibration_info(sel_id)
+            sel_txt, sel_bg, sel_fg = format_calibration_badge(
+                sel_cal, health=self._last_health_state if sel_id == model_id else ""
+            )
+            self.settings_cal_badge.configure(text=sel_txt, bg=sel_bg, fg=sel_fg)
+
+    def _sync_steps_ui(self) -> None:
         import json
 
+        self.settings_steps_listbox.delete(0, self.tk.END)
+        for idx, step in enumerate(self._editing_copy_steps, start=1):
+            self.settings_steps_listbox.insert(self.tk.END, format_copy_step_label(step, index=idx))
+        self.settings_copy_steps_text.delete("1.0", self.tk.END)
+        self.settings_copy_steps_text.insert(
+            "1.0", json.dumps(self._editing_copy_steps, indent=2)
+        )
+
+    def _on_toggle_advanced_json(self) -> None:
+        if self._show_advanced_json_var.get():
+            self.settings_json_container.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        else:
+            self.settings_json_container.grid_forget()
+
+    def _on_apply_json_to_steps(self) -> None:
+        import json
+
+        raw = self.settings_copy_steps_text.get("1.0", self.tk.END).strip()
+        try:
+            parsed = json.loads(raw)
+            norm = normalize_copy_steps(parsed)
+        except Exception as exc:
+            self.messagebox.showerror("Invalid copy_steps JSON", str(exc))
+            return
+        old_cp = [c.get("id") for c in extract_click_points(self._editing_copy_steps)]
+        new_cp = [c.get("id") for c in extract_click_points(norm)]
+        self._editing_copy_steps = norm
+        self._sync_steps_ui()
+        self._mark_settings_dirty(click_points_changed=(old_cp != new_cp))
+
+    def _open_step_editor_dialog(
+        self, existing_step: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        tk = self.tk
+        ttk = self.ttk
+        result: dict[str, Any] = {}
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Edit Copy Step" if existing_step is not None else "Add Copy Step")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frame = ttk.Frame(dlg, padding=12)
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.columnconfigure(1, weight=1)
+
+        init_type = str((existing_step or {}).get("type", "click_point")).strip().lower()
+        if init_type not in ("click_point", "wait", "key_repeat", "hotkey"):
+            init_type = "click_point"
+        type_var = tk.StringVar(value=init_type)
+
+        ttk.Label(frame, text="Step Type:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 6))
+        type_cb = ttk.Combobox(
+            frame,
+            textvariable=type_var,
+            values=["click_point", "wait", "key_repeat", "hotkey"],
+            state="readonly",
+            width=20,
+        )
+        type_cb.grid(row=0, column=1, sticky="w", pady=(0, 6))
+
+        body = ttk.Frame(frame)
+        body.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        body.columnconfigure(1, weight=1)
+
+        label_var = tk.StringVar(value=str((existing_step or {}).get("label", "")))
+        wait_var = tk.StringVar(value=str((existing_step or {}).get("duration_ms", 1000)))
+        existing_mods = {str(m).strip().lower() for m in ((existing_step or {}).get("modifiers") or [])}
+        mod_ctrl = tk.BooleanVar(value=("ctrl" in existing_mods))
+        mod_shift = tk.BooleanVar(value=("shift" in existing_mods))
+        mod_alt = tk.BooleanVar(value=("alt" in existing_mods))
+        kr_key_var = tk.StringVar(value=str((existing_step or {}).get("key", "Tab")))
+        hk_key_var = tk.StringVar(value=str((existing_step or {}).get("key", "c")).lower())
+        kr_count_var = tk.StringVar(value=str((existing_step or {}).get("count", 1)))
+        kr_delay_var = tk.StringVar(value=str((existing_step or {}).get("step_delay_ms", 120)))
+
+        def render_fields(*_args: Any) -> None:
+            for child in body.winfo_children():
+                child.destroy()
+            st = type_var.get()
+            if st == "click_point":
+                ttk.Label(body, text="Point Label:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+                ttk.Entry(body, textvariable=label_var, width=28).grid(row=0, column=1, sticky="ew", pady=4)
+                ttk.Label(
+                    body,
+                    text="Example: 'Scroll to bottom button' or 'Copy button'.",
+                    foreground="#555555",
+                ).grid(row=1, column=0, columnspan=2, sticky="w")
+            elif st == "wait":
+                ttk.Label(body, text="Duration (ms):").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+                ttk.Entry(body, textvariable=wait_var, width=16).grid(row=0, column=1, sticky="w", pady=4)
+            elif st in ("key_repeat", "hotkey"):
+                ttk.Label(body, text="Modifiers:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+                mods_row = ttk.Frame(body)
+                mods_row.grid(row=0, column=1, sticky="w", pady=4)
+                ttk.Checkbutton(mods_row, text="Ctrl", variable=mod_ctrl).pack(side=tk.LEFT, padx=(0, 8))
+                ttk.Checkbutton(mods_row, text="Shift", variable=mod_shift).pack(side=tk.LEFT, padx=(0, 8))
+                ttk.Checkbutton(mods_row, text="Alt", variable=mod_alt).pack(side=tk.LEFT)
+                ttk.Label(body, text="Key:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+                if st == "key_repeat":
+                    ttk.Combobox(
+                        body,
+                        textvariable=kr_key_var,
+                        values=list(VALID_KEY_REPEAT_KEYS),
+                        state="readonly",
+                        width=16,
+                    ).grid(row=1, column=1, sticky="w", pady=4)
+                    ttk.Label(body, text="Repeat Count:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+                    ttk.Entry(body, textvariable=kr_count_var, width=10).grid(row=2, column=1, sticky="w", pady=4)
+                    ttk.Label(body, text="Step Delay (ms):").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=4)
+                    ttk.Entry(body, textvariable=kr_delay_var, width=10).grid(row=3, column=1, sticky="w", pady=4)
+                else:
+                    ttk.Combobox(
+                        body,
+                        textvariable=hk_key_var,
+                        values=list(HOTKEY_KEY_CHOICES),
+                        state="readonly",
+                        width=16,
+                    ).grid(row=1, column=1, sticky="w", pady=4)
+
+        type_cb.bind("<<ComboboxSelected>>", render_fields)
+        render_fields()
+
+        def on_ok() -> None:
+            st = type_var.get()
+            if st == "click_point":
+                lbl = label_var.get().strip()
+                if not lbl:
+                    self.messagebox.showwarning("Step Editor", "Enter a label for the click point.", parent=dlg)
+                    return
+                existing_ids = {
+                    str(c.get("id", ""))
+                    for c in extract_click_points(self._editing_copy_steps)
+                }
+                if existing_step and existing_step.get("type") == "click_point" and existing_step.get("id"):
+                    step_id = str(existing_step["id"])
+                else:
+                    step_id = slugify_step_id(lbl, existing_ids=existing_ids)
+                cand: dict[str, Any] = {"type": "click_point", "id": step_id, "label": lbl}
+            elif st == "wait":
+                try:
+                    dur = int(wait_var.get().strip())
+                except ValueError:
+                    self.messagebox.showwarning("Step Editor", "Duration must be a whole number (ms).", parent=dlg)
+                    return
+                cand = {"type": "wait", "duration_ms": dur}
+            else:
+                mods = [m for m, v in (("ctrl", mod_ctrl.get()), ("shift", mod_shift.get()), ("alt", mod_alt.get())) if v]
+                if st == "key_repeat":
+                    try:
+                        cnt = int(kr_count_var.get().strip())
+                        dly = int(kr_delay_var.get().strip())
+                    except ValueError:
+                        self.messagebox.showwarning("Step Editor", "Count and delay must be whole numbers.", parent=dlg)
+                        return
+                    cand = {
+                        "type": "key_repeat",
+                        "modifiers": mods,
+                        "key": kr_key_var.get().strip(),
+                        "count": cnt,
+                        "step_delay_ms": dly,
+                    }
+                else:
+                    cand = {
+                        "type": "hotkey",
+                        "modifiers": mods,
+                        "key": hk_key_var.get().strip().lower(),
+                    }
+            try:
+                norm = normalize_copy_steps([cand])
+            except Exception as exc:
+                self.messagebox.showerror("Invalid Step", str(exc), parent=dlg)
+                return
+            result["step"] = norm[0]
+            dlg.destroy()
+
+        btn_row = ttk.Frame(frame)
+        btn_row.grid(row=2, column=0, columnspan=2, sticky="e")
+        ttk.Button(btn_row, text="OK", command=on_ok).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_row, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT)
+        self.root.wait_window(dlg)
+        return result.get("step")
+
+    def _on_step_add(self) -> None:
+        step = self._open_step_editor_dialog(None)
+        if step is None:
+            return
+        self._editing_copy_steps.append(step)
+        self._sync_steps_ui()
+        self._mark_settings_dirty(click_points_changed=(step.get("type") == "click_point"))
+
+    def _on_step_edit(self) -> None:
+        sel = self.settings_steps_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._editing_copy_steps):
+            return
+        old_step = self._editing_copy_steps[idx]
+        new_step = self._open_step_editor_dialog(old_step)
+        if new_step is None:
+            return
+        cp_changed = (old_step.get("type") == "click_point") != (new_step.get("type") == "click_point") or (
+            old_step.get("id") != new_step.get("id")
+        )
+        self._editing_copy_steps[idx] = new_step
+        self._sync_steps_ui()
+        self.settings_steps_listbox.selection_set(idx)
+        self._mark_settings_dirty(click_points_changed=cp_changed)
+
+    def _on_step_remove(self) -> None:
+        sel = self.settings_steps_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._editing_copy_steps):
+            return
+        removed = self._editing_copy_steps.pop(idx)
+        self._sync_steps_ui()
+        self._mark_settings_dirty(click_points_changed=(removed.get("type") == "click_point"))
+
+    def _on_step_move(self, delta: int) -> None:
+        sel = self.settings_steps_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        new_idx = idx + delta
+        if new_idx < 0 or new_idx >= len(self._editing_copy_steps):
+            return
+        self._editing_copy_steps[idx], self._editing_copy_steps[new_idx] = (
+            self._editing_copy_steps[new_idx],
+            self._editing_copy_steps[idx],
+        )
+        self._sync_steps_ui()
+        self.settings_steps_listbox.selection_set(new_idx)
+        self._mark_settings_dirty()
+
+    def _on_open_navigation_guide(self) -> None:
+        self.messagebox.showinfo(
+            "How to Find Copy Steps",
+            build_ui_navigation_guide_text(),
+        )
+
+    def _on_settings_new_model(self) -> None:
+        tk = self.tk
+        ttk = self.ttk
+        dlg = tk.Toplevel(self.root)
+        dlg.title("New Model Template")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frame = ttk.Frame(dlg, padding=12)
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.columnconfigure(1, weight=1)
+
+        id_var = tk.StringVar(value="")
+        name_var = tk.StringVar(value="")
+        hint_var = tk.StringVar(value="")
+
+        ttk.Label(frame, text="Model ID (lowercase slug):").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(frame, textvariable=id_var, width=28).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Label(frame, text="Display Name:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(frame, textvariable=name_var, width=28).grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Label(frame, text="Window Title Hint:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(frame, textvariable=hint_var, width=28).grid(row=2, column=1, sticky="ew", pady=4)
+
+        def on_create() -> None:
+            raw_id = id_var.get().strip()
+            disp = name_var.get().strip() or raw_id
+            hint = hint_var.get().strip()
+            try:
+                clean_id = normalize_profile_name(raw_id)
+                tpl = default_new_model_template(clean_id, disp, hint)
+                self.controller.save_model_template(
+                    clean_id, tpl, export_runtime=True, notify_bridge=True
+                )
+            except Exception as exc:
+                self.messagebox.showerror("Create Model Failed", str(exc), parent=dlg)
+                return
+            self.active_model_id = clean_id
+            self.controller.active_model_id = clean_id
+            dlg.destroy()
+            self._refresh_settings_tab()
+            self._refresh_health_badge()
+            self.status_msg_var.set(f"Created new model '{clean_id}' with default 3-step click flow.")
+
+        btn_row = ttk.Frame(frame)
+        btn_row.grid(row=3, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(btn_row, text="Create", command=on_create).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_row, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT)
+        self.root.wait_window(dlg)
+
+    def _refresh_settings_tab(self) -> None:
         try:
             models = self.controller.list_available_models()
         except Exception as exc:
@@ -3383,31 +4056,49 @@ class NoKeyAgentGUI:
             return
         self._models_by_id = {str(m["model_id"]): m for m in models}
         ids = sorted(self._models_by_id.keys())
-        self.settings_model_cb.configure(values=ids)
+        self._model_label_to_id = {}
+        self._model_id_to_label = {}
+        labels: list[str] = []
+        for mid in ids:
+            lbl = format_model_choice_label(self._models_by_id[mid])
+            self._model_label_to_id[lbl] = mid
+            self._model_id_to_label[mid] = lbl
+            labels.append(lbl)
+        self.settings_model_cb.configure(values=labels)
         if not ids:
             self.settings_meta_var.set("No model templates found.")
             return
         selected = self.active_model_id if self.active_model_id in self._models_by_id else ids[0]
         self.active_model_id = selected
         self.controller.active_model_id = selected
-        self.settings_model_var.set(selected)
-        model = self._models_by_id[selected]
-        origin = "built-in (user override)" if (model.get("is_builtin") and model.get("has_user_override")) else (
-            "built-in" if model.get("is_builtin") else "custom user model"
-        )
-        self.settings_meta_var.set(
-            f"Source: {origin} | Path: {model.get('source_path', '')} | "
-            f"Summary: {format_copy_steps_summary(model.get('copy_steps'))}"
-        )
-        self.settings_display_name_var.set(str(model.get("display_name", selected)))
-        self.settings_title_hint_var.set(str(model.get("chat_window_title_hint", "")))
-        self.settings_stop_mode_var.set(str(model.get("stop_detect_mode", "match_idle")))
-        self.settings_send_method_var.set(str(model.get("send_method", "enter")))
-        self.settings_focus_input_var.set(bool(model.get("focus_input_before_copy", True)))
-        self.settings_copy_steps_text.delete("1.0", self.tk.END)
-        self.settings_copy_steps_text.insert(
-            "1.0", json.dumps(model.get("copy_steps", []), indent=2)
-        )
+        self._selected_settings_model_id = selected
+        self._settings_loading = True
+        try:
+            self.settings_model_var.set(self._model_id_to_label[selected])
+            model = self._models_by_id[selected]
+            origin = "built-in (user override)" if (model.get("is_builtin") and model.get("has_user_override")) else (
+                "built-in" if model.get("is_builtin") else "custom user model"
+            )
+            self.settings_meta_var.set(
+                f"Source: {origin} | Path: {model.get('source_path', '')} | "
+                f"Summary: {format_copy_steps_summary(model.get('copy_steps'))}"
+            )
+            self.settings_display_name_var.set(str(model.get("display_name", selected)))
+            self.settings_title_hint_var.set(str(model.get("chat_window_title_hint", "")))
+            stop_key = str(model.get("stop_detect_mode", "match_idle"))
+            self.settings_stop_mode_var.set(
+                STOP_DETECT_MODE_KEY_TO_LABEL.get(stop_key, STOP_DETECT_MODE_KEY_TO_LABEL["match_idle"])
+            )
+            send_key = str(model.get("send_method", "enter"))
+            self.settings_send_method_var.set(
+                SEND_METHOD_KEY_TO_LABEL.get(send_key, SEND_METHOD_KEY_TO_LABEL["enter"])
+            )
+            self.settings_focus_input_var.set(bool(model.get("focus_input_before_copy", True)))
+            self._editing_copy_steps = list(model.get("copy_steps", []))
+            self._sync_steps_ui()
+            self._clear_settings_dirty()
+        finally:
+            self._settings_loading = False
         cal = self.controller.read_calibration_info(selected)
         comp = cal.get("completeness") or {"completed_steps": 0, "total_steps": 2, "missing_labels": []}
         status_txt = "CALIBRATED" if cal.get("calibrated") else "UNCALIBRATED"
@@ -3415,41 +4106,44 @@ class NoKeyAgentGUI:
         self.settings_cal_status_var.set(
             f"Calibration: {status_txt} ({comp.get('completed_steps', 0)}/{comp.get('total_steps', 2)} steps){missing_txt} | {cal.get('path', '')}"
         )
+        self._refresh_calibration_badges()
 
     def _on_settings_model_changed(self) -> None:
-        chosen = self.settings_model_var.get().strip()
+        chosen = self._selected_settings_model_id_resolved()
         if not chosen:
             return
         try:
-            self.controller.set_active_model(chosen, export_runtime=True, notify_bridge=False)
+            self.controller.set_active_model(
+                chosen, export_runtime=True, notify_bridge=True, persist_settings=True
+            )
         except Exception as exc:
             self.messagebox.showerror("Switch Model Failed", str(exc))
             return
         self.active_model_id = chosen
+        self._selected_settings_model_id = chosen
         self._refresh_settings_tab()
         self._refresh_health_badge()
         self.status_msg_var.set(f"Active model switched to '{chosen}'.")
         self._append_log("INFO", f"Active model switched to '{chosen}'.")
 
     def _on_settings_save_override(self) -> None:
-        import json
-
-        model_id = self.settings_model_var.get().strip()
+        model_id = self._selected_settings_model_id_resolved()
         if not model_id:
             self.messagebox.showwarning("Settings", "Select a model first.")
             return
-        raw_steps = self.settings_copy_steps_text.get("1.0", self.tk.END).strip()
         try:
-            parsed_steps = json.loads(raw_steps)
-            norm_steps = normalize_copy_steps(parsed_steps)
+            norm_steps = normalize_copy_steps(self._editing_copy_steps)
         except Exception as exc:
-            self.messagebox.showerror("Invalid copy_steps JSON", str(exc))
+            self.messagebox.showerror("Invalid copy_steps", str(exc))
             return
+        cp_changed = self._settings_click_points_changed
         base_model = dict(self._models_by_id.get(model_id, {}))
         base_model["display_name"] = self.settings_display_name_var.get().strip() or model_id
         base_model["chat_window_title_hint"] = self.settings_title_hint_var.get().strip()
-        base_model["stop_detect_mode"] = self.settings_stop_mode_var.get().strip() or "match_idle"
-        base_model["send_method"] = self.settings_send_method_var.get().strip() or "enter"
+        stop_label = self.settings_stop_mode_var.get().strip()
+        base_model["stop_detect_mode"] = STOP_DETECT_MODE_LABEL_TO_KEY.get(stop_label, "match_idle")
+        send_label = self.settings_send_method_var.get().strip()
+        base_model["send_method"] = SEND_METHOD_LABEL_TO_KEY.get(send_label, "enter")
         base_model["focus_input_before_copy"] = bool(self.settings_focus_input_var.get())
         base_model["copy_steps"] = norm_steps
         try:
@@ -3457,16 +4151,21 @@ class NoKeyAgentGUI:
                 model_id, base_model, export_runtime=True, notify_bridge=True
             )
         except Exception as exc:
-            self.messagebox.showerror("Save Override Failed", str(exc))
+            self.messagebox.showerror("Save Changes Failed", str(exc))
             return
         self._refresh_settings_tab()
         self._refresh_health_badge()
-        msg = f"Saved override for '{model_id}' -> {saved_path}"
+        msg = f"Saved changes for '{model_id}' -> {saved_path}"
         self.status_msg_var.set(msg)
         self._append_log("INFO", msg)
+        if cp_changed:
+            self.messagebox.showinfo(
+                "Recalibration Recommended",
+                "You modified click-point steps. Run Ctrl+Alt+C (or click 'Calibrate...') to record the updated screen coordinates.",
+            )
 
     def _on_settings_reset_override(self) -> None:
-        model_id = self.settings_model_var.get().strip()
+        model_id = self._selected_settings_model_id_resolved()
         if not model_id:
             return
         if not self.messagebox.askyesno(
@@ -3488,7 +4187,7 @@ class NoKeyAgentGUI:
         self._append_log("INFO", msg)
 
     def _on_settings_apply_reload(self) -> None:
-        model_id = self.settings_model_var.get().strip() or self.active_model_id
+        model_id = self._selected_settings_model_id_resolved() or self.active_model_id
         try:
             out_path, cmd_id = self.controller.reload_bridge_config(model_id=model_id)
         except Exception as exc:
@@ -3499,7 +4198,14 @@ class NoKeyAgentGUI:
         self._append_log("INFO", msg)
 
     def _on_settings_test_copy(self) -> None:
-        model_id = self.settings_model_var.get().strip() or self.active_model_id
+        model_id = self._selected_settings_model_id_resolved() or self.active_model_id
+        if self._settings_dirty:
+            proceed = self.messagebox.askyesno(
+                "Unsaved Changes",
+                "You have unsaved changes. Save and apply them to the bridge before running Test Copy?",
+            )
+            if proceed:
+                self._on_settings_save_override()
         try:
             cmd_id = self.controller.request_test_copy(model_id=model_id)
         except Exception as exc:
@@ -3774,29 +4480,7 @@ class NoKeyAgentGUI:
                 lines.append("Warnings: " + "; ".join(info["warnings"]))
             details_var.set("\n".join(lines))
 
-            total_n = int(comp.get("total_steps", 2) or 2)
-            guide_lines = [
-                "1. Make sure ahk\\bridge.ahk is running and your browser chat tab is open and visible.",
-                f"2. Step 1/{total_n} (Chat Input): Hover over the prompt input box and press Ctrl+Alt+C.",
-                f"3. Step 2/{total_n} (Stop/Send Pixel): Ensure the model is IDLE, hover over the Stop/Send icon/button,",
-                "   and press Ctrl+Alt+C again to save coordinates and idle pixel color.",
-            ]
-            next_num = 4
-            for idx, cp in enumerate(click_points, start=3):
-                guide_lines.append(
-                    f"{next_num}. Step {idx}/{total_n} ({cp['label']}): Hover over \"{cp['label']}\" and press Ctrl+Alt+C."
-                )
-                next_num += 1
-            guide_lines.append(
-                f"{next_num}. After calibrating, click Refresh below to confirm the saved values."
-            )
-            guide_lines.append(
-                f"{next_num + 1}. To start a run: click Start in the GUI, focus the chat window, and press Ctrl+Alt+S."
-            )
-            guide_lines.append(
-                "   (Manual fallback: copy the JSON reply to clipboard and press Ctrl+Alt+M.)"
-            )
-            guide_var.set("\n".join(guide_lines))
+            guide_var.set(build_calibration_guide_text(info))
             self._refresh_health_badge()
 
         def _reset_calibration() -> None:
