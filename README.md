@@ -403,6 +403,15 @@ Other top-level sections:
 - **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `needs_attention_failures`, `auto_exit_on_finish`.
 - **`limits`:** `max_turns`, `max_consecutive_errors`, `max_tool_calls_per_turn`, command timeouts, stdout/stderr truncation limits, `max_file_read_lines`, `max_list_dir_entries`, `max_list_dir_depth`.
 
+### Sequential Task Queue, Multi-Model Templates & 4-Tab GUI (Phases 9–12)
+
+- **Sequential Task Queue (`core\task_queue.py`):** Run multiple tasks in order from the GUI's **Live Run View** (`state\task_queue.json`). Each task deletes `state\session.json` to start in a fresh session, supports **Auto-advance** (default on) and **Pause after current**, injects a standalone-task note on task 2+, and exits AHK only after the final task completes.
+- **Multi-Model Templates & Per-Model Calibrations (`core\profiles.py`):** Built-in templates include `gemini`, `gemini_click`, `chatgpt`, `copilot`, and `duck_ai` (plus legacy alias `gemini_firefox`). Models define composable `copy_steps` (`click_point`, `wait`, `key_repeat`, `hotkey`). Per-model calibrations live in `state\calibrations\<model_id>.json` (falling back to `state\ahk_calibration.json` for `gemini`/`gemini_firefox`), and user overrides live in `state\models\`.
+- **Dynamic `Ctrl+Alt+C` Calibration & `test_copy`:** The calibration wizard steps through the active model's `click_point` entries dynamically. Use **Test Copy** in the GUI **Settings** tab to verify the copy pipeline live.
+  - *Click-based Copy note:* Fixed-coordinate Copy button clicks can miss on very short Turn-1 replies where the button sits higher up.
+  - *Duck.ai focus note:* Enable "Focus chat input box before executing copy steps" so `Ctrl+Shift+C` is handled by Duck.ai instead of opening browser DevTools.
+- **4-Tab Zero-JSON GUI:** **Live Run View**, **Project Memory**, **Saved Routines**, and **Settings** (covering **Model & Navigation**, **Permissions & Safety**, **Limits & Memory**, and collapsible **Advanced Timing & Paths** with read-only `paths.*` and atomic Save / Reload / Reset).
+
 ## Troubleshooting
 
 - **Wrong window gets pasted into (or nothing happens):** `bridge.ahk` locks onto `chat_hwnd` in `state\ahk_calibration.json` first, falling back to `chat_window_title_hint`. Run `Ctrl+Alt+C` on the window you want to target (keep that chat as the active tab). Closing and reopening a browser window changes its `hwnd`.

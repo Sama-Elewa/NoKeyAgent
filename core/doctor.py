@@ -23,6 +23,7 @@ from core.profiles import (
     list_profiles,
     load_model,
     merge_ahk_config,
+    normalize_copy_steps,
     resolve_calibration_path,
 )
 from core.sanitizer import safe_read_json, safe_read_text
@@ -430,13 +431,32 @@ def _check_active_profile(
         if profile_data.get("has_user_override")
         else f"ahk/profiles/{clean_name}.json"
     )
-    steps_txt = format_copy_steps_summary(profile_data.get("copy_steps"))
+    raw_steps = profile_data.get("copy_steps")
+    if raw_steps is not None:
+        try:
+            normalize_copy_steps(raw_steps)
+        except Exception as exc:
+            return (
+                DoctorCheck(
+                    name="active_profile",
+                    status="error",
+                    summary=f"Invalid copy_steps in {origin}: {exc}",
+                    fix="Open the Settings tab in the GUI to fix copy_steps or reset the model override.",
+                ),
+                profile_data,
+            )
+    alias_note = (
+        f" (legacy alias -> {profile_data.get('model_id')})"
+        if clean_name == "gemini_firefox" and profile_data.get("model_id") and profile_data.get("model_id") != "gemini_firefox"
+        else ""
+    )
+    steps_txt = format_copy_steps_summary(raw_steps)
     return (
         DoctorCheck(
             name="active_profile",
             status="ok",
             summary=(
-                f"Loaded {origin} "
+                f"Loaded {origin}{alias_note} "
                 f"(copy_mode={profile_data.get('copy_mode', 'keyboard')}, "
                 f"stop_detect_mode={profile_data['stop_detect_mode']}, "
                 f"send_method={profile_data['send_method']}, "

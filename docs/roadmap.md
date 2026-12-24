@@ -24,6 +24,24 @@
   - Gates `quit_ahk` until the final task finishes cleanly (or explicit user stop), supports **Auto-advance** and **Pause after current**, and surfaces **Retry / Skip / Stop** recovery banners on failed or paused tasks.
   - Automatically marks stale `running` items as `paused` on reload after an unexpected exit.
 
+## Phase 10 (Implemented): Multi-Model Templates & Dynamic Calibration
+
+- Built-in model templates (`gemini`, `gemini_click`, `chatgpt`, `copilot`, `duck_ai`, plus legacy `gemini_firefox` alias).
+- Composable `copy_steps` pipeline (`click_point`, `wait`, `key_repeat`, `hotkey`), per-model calibrations in `state/calibrations/<model_id>.json` (legacy `state/ahk_calibration.json` fallback for `gemini`/`gemini_firefox`), and user overrides in `state/models/`.
+- Dynamic `Ctrl+Alt+C` calibration wizard driven by the active model's `click_point` steps, plus `test_copy` command for live verification.
+
+## Phase 11 (Implemented): Zero-JSON GUI Model Builder
+
+- 4-tab desktop GUI: **Live Run View**, **Project Memory**, **Saved Routines**, and **Settings**.
+- Visual **Copy Steps Pipeline** builder with add/edit/remove/reorder controls, calibration badges, and optional collapsed **Advanced JSON** escape hatch.
+- Built-in walkthrough for finding copy steps on any AI chat site (including Duck.ai `Ctrl+Shift+C` focus behavior and short Turn-1 click-based Copy note).
+
+## Phase 12 (Implemented): GUI Settings Editor, Doctor Sync & Zero-JSON Polish
+
+- Completed the scrollable **Settings** tab with **Permissions & Safety**, **Limits & Memory**, collapsible **Advanced Timing & Paths** (read-only `paths.*`), and atomic Save / Reload / Reset footer controls.
+- Synced `core/doctor.py` to validate active model resolution (`state/models/` overrides and `gemini_firefox` alias), `copy_steps` schema, and per-model calibration completeness with missing `click_point` labels.
+- Synced all `launch_agent.bat` Usage lines to include `[--use-memory|--no-memory] [--run-routine <name>]`.
+
 ## Deferred: Scheduled Background Tasks
 
 **Status:** Deferred (design note only — not implemented).

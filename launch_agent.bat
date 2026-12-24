@@ -87,19 +87,19 @@ exit /b 1
 
 :err_missing_ws
 echo [ERROR] Missing path after --workspace.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_mode
 echo [ERROR] Missing value after --mode.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_workflow
 echo [ERROR] Missing value after --workflow.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -186,7 +186,7 @@ if /i "%MODE%"=="read_only" (
     goto workflow_check
 )
 echo [ERROR] Invalid --mode value: "%MODE%" (expected auto, guarded, or read_only)
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -205,7 +205,7 @@ if /i "%WORKFLOW%"=="do" (
     goto args_ready
 )
 echo [ERROR] Invalid --workflow value: "%WORKFLOW%" (expected ask, plan, or do)
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 

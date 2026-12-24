@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 import queue
 import re
@@ -310,6 +311,244 @@ def format_test_copy_result(result: dict[str, Any]) -> tuple[bool, str]:
         "Duck.ai Ctrl+Shift+C are intercepted by the site (not DevTools), or re-run Ctrl+Alt+C."
     )
     return False, f"Test Copy FAILED: {err}\n{hint}"
+
+
+SETTINGS_ACTION_TOOLS: tuple[str, ...] = (
+    "list_dir",
+    "search_files",
+    "read_file",
+    "write_file",
+    "replace_in_file",
+    "run_command",
+)
+PERMISSION_OVERRIDE_CHOICES: tuple[str, ...] = ("Inherit", "Allow", "Ask", "Deny")
+_OVERRIDE_LABEL_TO_KEY = {"allow": "allow", "ask": "ask", "deny": "deny"}
+
+DEFAULT_EDITABLE_SETTINGS: dict[str, Any] = {
+    "permissions": {
+        "preset": "auto",
+        "overrides": {},
+    },
+    "limits": {
+        "max_turns": 25,
+        "max_consecutive_errors": 3,
+        "max_tool_calls_per_turn": 15,
+        "default_command_timeout_sec": 30,
+        "max_command_timeout_sec": 120,
+        "max_file_read_lines": 400,
+        "max_list_dir_entries": 200,
+        "max_list_dir_depth": 4,
+        "max_output_chars": 6000,
+        "output_head_chars": 2000,
+        "output_tail_chars": 4000,
+    },
+    "memory": {
+        "use_memory": False,
+        "max_chars": 2000,
+    },
+    "history": {
+        "max_runs_kept": 20,
+    },
+    "orchestrator": {
+        "poll_interval_ms": 250,
+        "capture_timeout_sec": 240,
+        "needs_attention_failures": 2,
+        "auto_exit_on_finish": True,
+    },
+    "ahk": {
+        "poll_interval_ms": 250,
+        "color_tolerance": 18,
+        "start_appear_timeout_ms": 10000,
+        "response_timeout_ms": 180000,
+        "post_stop_delay_ms": 250,
+        "copy_retries": 3,
+        "clip_wait_sec": 3.0,
+        "paste_settle_ms": 150,
+        "click_settle_ms": 120,
+        "quit_ahk_on_finish": True,
+    },
+    "enter": {
+        "keyword_regex": "(?i)(error|exception|failed|bug|todo|task|untitled|blender|vscode|cmd|powershell)",
+        "capture_selection": False,
+    },
+}
+
+
+def _parse_int_field(raw: Any, label: str, *, min_value: int = 1, max_value: int | None = None) -> int:
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"{label} is required.")
+    try:
+        val = int(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a whole number (got {raw!r}).") from exc
+    if val < min_value:
+        raise ValueError(f"{label} must be at least {min_value} (got {val}).")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{label} must be at most {max_value} (got {val}).")
+    return val
+
+
+def _parse_float_field(raw: Any, label: str, *, min_value: float = 0.1) -> float:
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"{label} is required.")
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a number (got {raw!r}).") from exc
+    if val < min_value:
+        raise ValueError(f"{label} must be at least {min_value} (got {val}).")
+    return val
+
+
+def build_settings_update(base_settings: dict[str, Any], form_values: dict[str, Any]) -> dict[str, Any]:
+    """Validate GUI Settings form values and merge into a copy of base_settings.
+
+    Preserves all unknown top-level and nested keys.
+    """
+    updated = copy.deepcopy(base_settings) if isinstance(base_settings, dict) else {}
+
+    perm_in = form_values.get("permissions") or {}
+    preset = str(perm_in.get("preset", "auto")).strip().lower()
+    if preset not in VALID_PRESETS:
+        raise ValueError(
+            f"Invalid permission preset {preset!r}. Expected one of: {', '.join(sorted(VALID_PRESETS))}."
+        )
+    perm_out = updated.setdefault("permissions", {})
+    if not isinstance(perm_out, dict):
+        perm_out = {}
+        updated["permissions"] = perm_out
+    perm_out["preset"] = preset
+
+    existing_overrides = perm_out.get("overrides")
+    overrides_out: dict[str, str] = dict(existing_overrides) if isinstance(existing_overrides, dict) else {}
+    form_overrides = perm_in.get("overrides") or {}
+    for tool_name in SETTINGS_ACTION_TOOLS:
+        choice = str(form_overrides.get(tool_name, "Inherit")).strip().lower()
+        if choice in ("", "inherit"):
+            overrides_out.pop(tool_name, None)
+        elif choice in _OVERRIDE_LABEL_TO_KEY:
+            overrides_out[tool_name] = _OVERRIDE_LABEL_TO_KEY[choice]
+        else:
+            raise ValueError(f"Invalid override for {tool_name}: {choice!r}.")
+    perm_out["overrides"] = overrides_out
+
+    lim_in = form_values.get("limits") or {}
+    lim_out = updated.setdefault("limits", {})
+    if not isinstance(lim_out, dict):
+        lim_out = {}
+        updated["limits"] = lim_out
+    int_limits = (
+        ("max_turns", "Max Turns", 1, None),
+        ("max_consecutive_errors", "Max Consecutive Errors", 1, None),
+        ("max_tool_calls_per_turn", "Max Tool Calls / Turn", 1, None),
+        ("default_command_timeout_sec", "Default Command Timeout (sec)", 1, None),
+        ("max_command_timeout_sec", "Max Command Timeout (sec)", 1, None),
+        ("max_file_read_lines", "Max File Read Lines", 1, None),
+        ("max_list_dir_entries", "Max List Dir Entries", 1, None),
+        ("max_list_dir_depth", "Max List Dir Depth", 1, None),
+        ("max_output_chars", "Max Output Chars", 1, None),
+        ("output_head_chars", "Output Head Chars", 0, None),
+        ("output_tail_chars", "Output Tail Chars", 0, None),
+    )
+    for key, label, min_v, max_v in int_limits:
+        lim_out[key] = _parse_int_field(lim_in.get(key), label, min_value=min_v, max_value=max_v)
+
+    if lim_out["default_command_timeout_sec"] > lim_out["max_command_timeout_sec"]:
+        raise ValueError(
+            "Default Command Timeout (sec) must be less than or equal to Max Command Timeout (sec)."
+        )
+
+    mem_in = form_values.get("memory") or {}
+    mem_out = updated.setdefault("memory", {})
+    if not isinstance(mem_out, dict):
+        mem_out = {}
+        updated["memory"] = mem_out
+    mem_out["use_memory"] = bool(mem_in.get("use_memory", False))
+    mem_out["max_chars"] = _parse_int_field(mem_in.get("max_chars"), "Memory Max Chars", min_value=1)
+
+    hist_in = form_values.get("history") or {}
+    hist_out = updated.setdefault("history", {})
+    if not isinstance(hist_out, dict):
+        hist_out = {}
+        updated["history"] = hist_out
+    hist_out["max_runs_kept"] = _parse_int_field(hist_in.get("max_runs_kept"), "History Max Runs Kept", min_value=1)
+
+    orch_in = form_values.get("orchestrator") or {}
+    orch_out = updated.setdefault("orchestrator", {})
+    if not isinstance(orch_out, dict):
+        orch_out = {}
+        updated["orchestrator"] = orch_out
+    orch_out["poll_interval_ms"] = _parse_int_field(orch_in.get("poll_interval_ms"), "Orchestrator Poll Interval (ms)", min_value=1)
+    orch_out["capture_timeout_sec"] = _parse_int_field(orch_in.get("capture_timeout_sec"), "Capture Timeout (sec)", min_value=1)
+    orch_out["needs_attention_failures"] = _parse_int_field(orch_in.get("needs_attention_failures"), "Needs Attention Failures", min_value=1)
+    orch_out["auto_exit_on_finish"] = bool(orch_in.get("auto_exit_on_finish", True))
+
+    ahk_in = form_values.get("ahk") or {}
+    ahk_out = updated.setdefault("ahk", {})
+    if not isinstance(ahk_out, dict):
+        ahk_out = {}
+        updated["ahk"] = ahk_out
+    ahk_out["poll_interval_ms"] = _parse_int_field(ahk_in.get("poll_interval_ms"), "AHK Poll Interval (ms)", min_value=1)
+    ahk_out["color_tolerance"] = _parse_int_field(ahk_in.get("color_tolerance"), "Color Tolerance", min_value=0, max_value=255)
+    ahk_out["start_appear_timeout_ms"] = _parse_int_field(ahk_in.get("start_appear_timeout_ms"), "Start Appear Timeout (ms)", min_value=1)
+    ahk_out["response_timeout_ms"] = _parse_int_field(ahk_in.get("response_timeout_ms"), "Response Timeout (ms)", min_value=1)
+    ahk_out["post_stop_delay_ms"] = _parse_int_field(ahk_in.get("post_stop_delay_ms"), "Post-Stop Delay (ms)", min_value=0)
+    ahk_out["copy_retries"] = _parse_int_field(ahk_in.get("copy_retries"), "Copy Retries", min_value=1)
+    ahk_out["clip_wait_sec"] = _parse_float_field(ahk_in.get("clip_wait_sec"), "Clipboard Wait (sec)", min_value=0.1)
+    ahk_out["paste_settle_ms"] = _parse_int_field(ahk_in.get("paste_settle_ms"), "Paste Settle (ms)", min_value=0)
+    ahk_out["click_settle_ms"] = _parse_int_field(ahk_in.get("click_settle_ms"), "Click Settle (ms)", min_value=0)
+    ahk_out["quit_ahk_on_finish"] = bool(ahk_in.get("quit_ahk_on_finish", True))
+
+    enter_in = form_values.get("enter") or {}
+    enter_out = updated.setdefault("enter", {})
+    if not isinstance(enter_out, dict):
+        enter_out = {}
+        updated["enter"] = enter_out
+    keyword_regex = str(enter_in.get("keyword_regex", "")).strip()
+    if keyword_regex:
+        try:
+            re.compile(keyword_regex)
+        except re.error as exc:
+            raise ValueError(f"Enter Keyword Regex is invalid: {exc}") from exc
+    enter_out["keyword_regex"] = keyword_regex
+    enter_out["capture_selection"] = bool(enter_in.get("capture_selection", False))
+
+    return updated
+
+
+def load_settings_from_disk(settings_path: Path) -> dict[str, Any]:
+    data = safe_read_json(settings_path, default=None)
+    if not isinstance(data, dict):
+        raise ValueError(f"{settings_path.name} is empty or not a JSON object.")
+    return data
+
+
+def save_settings_atomic(settings_path: Path, data: dict[str, Any]) -> Path:
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(settings_path, data)
+    return settings_path
+
+
+def reset_settings_to_defaults(
+    existing: dict[str, Any], *, active_model_id: str | None = None
+) -> dict[str, Any]:
+    """Reset editable sections to defaults while preserving paths, profile, and unknown keys."""
+    result = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+    for section in ("permissions", "limits", "memory", "history", "orchestrator", "enter"):
+        result[section] = copy.deepcopy(DEFAULT_EDITABLE_SETTINGS[section])
+    ahk_section = result.get("ahk")
+    if not isinstance(ahk_section, dict):
+        ahk_section = {}
+    else:
+        ahk_section = copy.deepcopy(ahk_section)
+    for k, v in DEFAULT_EDITABLE_SETTINGS["ahk"].items():
+        ahk_section[k] = v
+    result["ahk"] = ahk_section
+    if active_model_id:
+        result["profile"] = active_model_id
+    return result
 
 
 def _resolve_path_from_base(value: str, base_dir: Path) -> Path:
@@ -2183,6 +2422,41 @@ class NoKeyAgentGUI:
         self._pending_test_copy_cmd_id: int | None = None
         self._last_health_state: str = "unknown"
 
+        # Phase 12: config/settings.json editor variables
+        self.app_perm_preset_var = tk.StringVar(value="auto")
+        self.app_perm_override_vars: dict[str, Any] = {
+            tool: tk.StringVar(value="Inherit") for tool in SETTINGS_ACTION_TOOLS
+        }
+        self.app_limit_vars: dict[str, Any] = {
+            key: tk.StringVar(value=str(val))
+            for key, val in DEFAULT_EDITABLE_SETTINGS["limits"].items()
+        }
+        self.app_use_memory_var = tk.BooleanVar(value=False)
+        self.app_memory_max_chars_var = tk.StringVar(value="2000")
+        self.app_history_max_runs_var = tk.StringVar(value="20")
+        self.app_orch_vars: dict[str, Any] = {
+            "poll_interval_ms": tk.StringVar(value="250"),
+            "capture_timeout_sec": tk.StringVar(value="240"),
+            "needs_attention_failures": tk.StringVar(value="2"),
+        }
+        self.app_orch_auto_exit_var = tk.BooleanVar(value=True)
+        self.app_ahk_vars: dict[str, Any] = {
+            key: tk.StringVar(value=str(val))
+            for key, val in DEFAULT_EDITABLE_SETTINGS["ahk"].items()
+            if key != "quit_ahk_on_finish"
+        }
+        self.app_ahk_quit_on_finish_var = tk.BooleanVar(value=True)
+        self.app_enter_regex_var = tk.StringVar(value="")
+        self.app_enter_capture_sel_var = tk.BooleanVar(value=False)
+        self.app_paths_vars: dict[str, Any] = {
+            key: tk.StringVar(value="")
+            for key in ("base_dir", "workspace_root", "ipc_dir", "state_dir", "log_file")
+        }
+        self.app_show_advanced_var = tk.BooleanVar(value=False)
+        self.app_settings_status_var = tk.StringVar(
+            value="Changes to config/settings.json apply on the next run."
+        )
+
         self.status_msg_var = tk.StringVar(value="Ready. Enter a task and click Start.")
 
         self._build_ui(skill_choices)
@@ -2193,6 +2467,7 @@ class NoKeyAgentGUI:
         routine_warn = self._refresh_routines_tab()
         queue_warn = self._refresh_queue_panel(recover_running=True)
         self._refresh_settings_tab()
+        self._load_app_settings_into_ui()
 
         initial_task = self.controller.read_initial_task()
         if initial_task.strip():
@@ -2802,7 +3077,220 @@ class NoKeyAgentGUI:
             foreground="#1167b1",
             wraplength=920,
             justify=tk.LEFT,
-        ).grid(row=5, column=0, sticky="w")
+        ).grid(row=5, column=0, sticky="w", pady=(0, 10))
+
+        # --- Sub-Section 2: Permissions & Safety ---
+        perm_frame = ttk.LabelFrame(settings_tab, text="Permissions & Safety", padding=8)
+        perm_frame.grid(row=6, column=0, sticky="ew", pady=(0, 8))
+        perm_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(perm_frame, text="Default Permission Preset:").grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 4)
+        )
+        self.app_perm_preset_cb = ttk.Combobox(
+            perm_frame,
+            textvariable=self.app_perm_preset_var,
+            values=["auto", "guarded", "read_only"],
+            state="readonly",
+            width=18,
+        )
+        self.app_perm_preset_cb.grid(row=0, column=1, sticky="w", pady=(0, 4))
+        ttk.Label(
+            perm_frame,
+            text=(
+                "Recommended: 'guarded' for everyday runs (auto-allows reads, prompts before writes/commands). "
+                "'auto' is kept as the default only for backward compatibility."
+            ),
+            foreground="#555555",
+            wraplength=880,
+            justify=tk.LEFT,
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        ov_frame = ttk.Frame(perm_frame)
+        ov_frame.grid(row=2, column=0, columnspan=4, sticky="ew")
+        for idx, tool_name in enumerate(SETTINGS_ACTION_TOOLS):
+            r, c = divmod(idx, 3)
+            ttk.Label(ov_frame, text=f"{tool_name}:").grid(
+                row=r, column=c * 2, sticky="w", padx=(0 if c == 0 else 14, 4), pady=2
+            )
+            cb = ttk.Combobox(
+                ov_frame,
+                textvariable=self.app_perm_override_vars[tool_name],
+                values=list(PERMISSION_OVERRIDE_CHOICES),
+                state="readonly",
+                width=10,
+            )
+            cb.grid(row=r, column=c * 2 + 1, sticky="w", pady=2)
+        ttk.Label(
+            perm_frame,
+            text="Saving 'Inherit' omits that tool from permissions.overrides.",
+            foreground="#666666",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        # --- Sub-Section 3: Limits & Memory ---
+        lim_frame = ttk.LabelFrame(settings_tab, text="Limits & Memory", padding=8)
+        lim_frame.grid(row=7, column=0, sticky="ew", pady=(0, 8))
+        for col_i in (1, 3, 5):
+            lim_frame.columnconfigure(col_i, weight=1)
+
+        lim_fields = [
+            ("max_turns", "Max Turns:"),
+            ("max_consecutive_errors", "Max Consecutive Errors:"),
+            ("max_tool_calls_per_turn", "Max Tool Calls / Turn:"),
+            ("default_command_timeout_sec", "Default Cmd Timeout (s):"),
+            ("max_command_timeout_sec", "Max Cmd Timeout (s):"),
+            ("max_file_read_lines", "Max File Read Lines:"),
+            ("max_list_dir_entries", "Max List Dir Entries:"),
+            ("max_list_dir_depth", "Max List Dir Depth:"),
+            ("max_output_chars", "Max Output Chars:"),
+            ("output_head_chars", "Output Head Chars:"),
+            ("output_tail_chars", "Output Tail Chars:"),
+        ]
+        for idx, (key, label) in enumerate(lim_fields):
+            r, c = divmod(idx, 3)
+            ttk.Label(lim_frame, text=label).grid(
+                row=r, column=c * 2, sticky="w", padx=(0 if c == 0 else 12, 4), pady=2
+            )
+            ttk.Entry(lim_frame, textvariable=self.app_limit_vars[key], width=10).grid(
+                row=r, column=c * 2 + 1, sticky="w", pady=2
+            )
+
+        mem_hist_row = ttk.Frame(lim_frame)
+        mem_hist_row.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(6, 0))
+        ttk.Checkbutton(
+            mem_hist_row,
+            text="Enable Project Memory by default",
+            variable=self.app_use_memory_var,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Label(mem_hist_row, text="Memory Max Chars:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(mem_hist_row, textvariable=self.app_memory_max_chars_var, width=8).pack(
+            side=tk.LEFT, padx=(0, 14)
+        )
+        ttk.Label(mem_hist_row, text="History Max Runs Kept:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(mem_hist_row, textvariable=self.app_history_max_runs_var, width=8).pack(side=tk.LEFT)
+
+        # --- Sub-Section 4: Advanced Timing & Paths (collapsible) ---
+        adv_outer = ttk.LabelFrame(settings_tab, text="Advanced Timing & Paths", padding=8)
+        adv_outer.grid(row=8, column=0, sticky="ew", pady=(0, 8))
+        adv_outer.columnconfigure(0, weight=1)
+        ttk.Checkbutton(
+            adv_outer,
+            text="Show advanced timing, enter trigger, and read-only path settings",
+            variable=self.app_show_advanced_var,
+            command=self._on_toggle_advanced_settings,
+        ).grid(row=0, column=0, sticky="w")
+
+        self.app_advanced_container = ttk.Frame(adv_outer)
+        self.app_advanced_container.columnconfigure(0, weight=1)
+
+        orch_frame = ttk.LabelFrame(self.app_advanced_container, text="Orchestrator", padding=6)
+        orch_frame.grid(row=0, column=0, sticky="ew", pady=(6, 6))
+        orch_fields = [
+            ("poll_interval_ms", "Poll Interval (ms):"),
+            ("capture_timeout_sec", "Capture Timeout (s):"),
+            ("needs_attention_failures", "Needs Attention Failures:"),
+        ]
+        for idx, (key, label) in enumerate(orch_fields):
+            ttk.Label(orch_frame, text=label).grid(
+                row=0, column=idx * 2, sticky="w", padx=(0 if idx == 0 else 12, 4), pady=2
+            )
+            ttk.Entry(orch_frame, textvariable=self.app_orch_vars[key], width=9).grid(
+                row=0, column=idx * 2 + 1, sticky="w", pady=2
+            )
+        ttk.Checkbutton(
+            orch_frame,
+            text="Auto-exit on finish",
+            variable=self.app_orch_auto_exit_var,
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        ahk_frame = ttk.LabelFrame(self.app_advanced_container, text="AHK Timing", padding=6)
+        ahk_frame.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        ahk_fields = [
+            ("poll_interval_ms", "Poll Interval (ms):"),
+            ("color_tolerance", "Color Tolerance (0-255):"),
+            ("start_appear_timeout_ms", "Start Appear Timeout (ms):"),
+            ("response_timeout_ms", "Response Timeout (ms):"),
+            ("post_stop_delay_ms", "Post-Stop Delay (ms):"),
+            ("copy_retries", "Copy Retries:"),
+            ("clip_wait_sec", "Clipboard Wait (s):"),
+            ("paste_settle_ms", "Paste Settle (ms):"),
+            ("click_settle_ms", "Click Settle (ms):"),
+        ]
+        for idx, (key, label) in enumerate(ahk_fields):
+            r, c = divmod(idx, 3)
+            ttk.Label(ahk_frame, text=label).grid(
+                row=r, column=c * 2, sticky="w", padx=(0 if c == 0 else 12, 4), pady=2
+            )
+            ttk.Entry(ahk_frame, textvariable=self.app_ahk_vars[key], width=10).grid(
+                row=r, column=c * 2 + 1, sticky="w", pady=2
+            )
+        ttk.Checkbutton(
+            ahk_frame,
+            text="Quit AHK on finish",
+            variable=self.app_ahk_quit_on_finish_var,
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        enter_frame = ttk.LabelFrame(self.app_advanced_container, text="Enter Trigger", padding=6)
+        enter_frame.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        enter_frame.columnconfigure(1, weight=1)
+        ttk.Label(enter_frame, text="Keyword Regex:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(enter_frame, textvariable=self.app_enter_regex_var).grid(
+            row=0, column=1, sticky="ew"
+        )
+        ttk.Checkbutton(
+            enter_frame,
+            text="Capture selection on Enter",
+            variable=self.app_enter_capture_sel_var,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        paths_frame = ttk.LabelFrame(self.app_advanced_container, text="Paths (Read-Only)", padding=6)
+        paths_frame.grid(row=3, column=0, sticky="ew")
+        paths_frame.columnconfigure(1, weight=1)
+        for idx, (key, label) in enumerate(
+            [
+                ("base_dir", "base_dir:"),
+                ("workspace_root", "workspace_root:"),
+                ("ipc_dir", "ipc_dir:"),
+                ("state_dir", "state_dir:"),
+                ("log_file", "log_file:"),
+            ]
+        ):
+            ttk.Label(paths_frame, text=label).grid(row=idx, column=0, sticky="w", padx=(0, 6), pady=1)
+            ttk.Entry(paths_frame, textvariable=self.app_paths_vars[key], state="readonly").grid(
+                row=idx, column=1, sticky="ew", pady=1
+            )
+        ttk.Label(
+            paths_frame,
+            text=(
+                "Paths stay repo-relative for portability (advanced users can edit config/settings.json manually if needed)."
+            ),
+            foreground="#666666",
+            wraplength=860,
+            justify=tk.LEFT,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        # --- Footer Controls for config/settings.json ---
+        app_btns = ttk.Frame(settings_tab)
+        app_btns.grid(row=9, column=0, sticky="ew", pady=(0, 4))
+        self.app_settings_save_btn = ttk.Button(
+            app_btns, text="Save Settings", command=self._on_app_settings_save
+        )
+        self.app_settings_save_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.app_settings_reload_btn = ttk.Button(
+            app_btns, text="Reload from Disk", command=self._on_app_settings_reload
+        )
+        self.app_settings_reload_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.app_settings_reset_btn = ttk.Button(
+            app_btns, text="Reset Settings to Defaults", command=self._on_app_settings_reset
+        )
+        self.app_settings_reset_btn.pack(side=tk.LEFT)
+        ttk.Label(
+            settings_tab,
+            textvariable=self.app_settings_status_var,
+            foreground="#333333",
+            wraplength=920,
+            justify=tk.LEFT,
+        ).grid(row=10, column=0, sticky="w", pady=(0, 4))
 
         # --- Row 3: Quick Actions ---
         actions = ttk.Frame(main)
@@ -2896,6 +3384,10 @@ class NoKeyAgentGUI:
             self.settings_reset_btn.configure(state=run_state)
             self.settings_apply_btn.configure(state=run_state)
             self.settings_test_copy_btn.configure(state=run_state)
+        if hasattr(self, "app_settings_save_btn"):
+            self.app_settings_save_btn.configure(state=run_state)
+            self.app_settings_reload_btn.configure(state=run_state)
+            self.app_settings_reset_btn.configure(state=run_state)
         self.queue_run_btn.configure(state=run_state)
         self.queue_clear_btn.configure(state=run_state)
         if is_running:
@@ -4214,6 +4706,145 @@ class NoKeyAgentGUI:
         self._pending_test_copy_cmd_id = cmd_id
         msg = f"Sent test_copy (cmd #{cmd_id}); waiting for bridge result..."
         self.settings_test_copy_var.set(msg)
+        self._append_log("INFO", msg)
+
+    # ---------- Phase 12: config/settings.json Editor ----------
+
+    def _on_toggle_advanced_settings(self) -> None:
+        if self.app_show_advanced_var.get():
+            self.app_advanced_container.grid(row=1, column=0, sticky="ew")
+        else:
+            self.app_advanced_container.grid_forget()
+
+    def _load_app_settings_into_ui(self, data: dict[str, Any] | None = None) -> None:
+        src = data if isinstance(data, dict) else self.controller.settings
+        perm = src.get("permissions") if isinstance(src.get("permissions"), dict) else {}
+        preset = str(perm.get("preset", "auto")).strip().lower()
+        if preset not in VALID_PRESETS:
+            preset = "auto"
+        self.app_perm_preset_var.set(preset)
+        overrides = perm.get("overrides") if isinstance(perm.get("overrides"), dict) else {}
+        for tool_name in SETTINGS_ACTION_TOOLS:
+            raw_ov = str(overrides.get(tool_name, "")).strip().lower()
+            label = raw_ov.capitalize() if raw_ov in ("allow", "ask", "deny") else "Inherit"
+            self.app_perm_override_vars[tool_name].set(label)
+
+        lim = src.get("limits") if isinstance(src.get("limits"), dict) else {}
+        for key, default_val in DEFAULT_EDITABLE_SETTINGS["limits"].items():
+            self.app_limit_vars[key].set(str(lim.get(key, default_val)))
+
+        mem = src.get("memory") if isinstance(src.get("memory"), dict) else {}
+        self.app_use_memory_var.set(bool(mem.get("use_memory", False)))
+        self.app_memory_max_chars_var.set(str(mem.get("max_chars", 2000)))
+
+        hist = src.get("history") if isinstance(src.get("history"), dict) else {}
+        self.app_history_max_runs_var.set(str(hist.get("max_runs_kept", 20)))
+
+        orch = src.get("orchestrator") if isinstance(src.get("orchestrator"), dict) else {}
+        for key in ("poll_interval_ms", "capture_timeout_sec", "needs_attention_failures"):
+            self.app_orch_vars[key].set(
+                str(orch.get(key, DEFAULT_EDITABLE_SETTINGS["orchestrator"][key]))
+            )
+        self.app_orch_auto_exit_var.set(bool(orch.get("auto_exit_on_finish", True)))
+
+        ahk = src.get("ahk") if isinstance(src.get("ahk"), dict) else {}
+        for key, default_val in DEFAULT_EDITABLE_SETTINGS["ahk"].items():
+            if key == "quit_ahk_on_finish":
+                self.app_ahk_quit_on_finish_var.set(bool(ahk.get(key, default_val)))
+            else:
+                self.app_ahk_vars[key].set(str(ahk.get(key, default_val)))
+
+        enter = src.get("enter") if isinstance(src.get("enter"), dict) else {}
+        self.app_enter_regex_var.set(
+            str(enter.get("keyword_regex", DEFAULT_EDITABLE_SETTINGS["enter"]["keyword_regex"]))
+        )
+        self.app_enter_capture_sel_var.set(bool(enter.get("capture_selection", False)))
+
+        paths = src.get("paths") if isinstance(src.get("paths"), dict) else {}
+        for key, var in self.app_paths_vars.items():
+            var.set(str(paths.get(key, "")))
+
+    def _collect_app_settings_form(self) -> dict[str, Any]:
+        return {
+            "permissions": {
+                "preset": self.app_perm_preset_var.get().strip().lower(),
+                "overrides": {
+                    tool: var.get().strip() for tool, var in self.app_perm_override_vars.items()
+                },
+            },
+            "limits": {k: v.get() for k, v in self.app_limit_vars.items()},
+            "memory": {
+                "use_memory": bool(self.app_use_memory_var.get()),
+                "max_chars": self.app_memory_max_chars_var.get(),
+            },
+            "history": {"max_runs_kept": self.app_history_max_runs_var.get()},
+            "orchestrator": {
+                **{k: v.get() for k, v in self.app_orch_vars.items()},
+                "auto_exit_on_finish": bool(self.app_orch_auto_exit_var.get()),
+            },
+            "ahk": {
+                **{k: v.get() for k, v in self.app_ahk_vars.items()},
+                "quit_ahk_on_finish": bool(self.app_ahk_quit_on_finish_var.get()),
+            },
+            "enter": {
+                "keyword_regex": self.app_enter_regex_var.get(),
+                "capture_selection": bool(self.app_enter_capture_sel_var.get()),
+            },
+        }
+
+    def _on_app_settings_save(self) -> None:
+        try:
+            updated = build_settings_update(self.controller.settings, self._collect_app_settings_form())
+            settings_path = self.controller.repo_root / "config" / "settings.json"
+            save_settings_atomic(settings_path, updated)
+        except Exception as exc:
+            self.app_settings_status_var.set(f"Validation error: {exc}")
+            self.messagebox.showerror("Invalid Settings", str(exc))
+            return
+        self.controller.settings = updated
+        msg = "Settings saved atomically to config/settings.json. Changes apply on the next run."
+        self.app_settings_status_var.set(msg)
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _on_app_settings_reload(self) -> None:
+        settings_path = self.controller.repo_root / "config" / "settings.json"
+        try:
+            loaded = load_settings_from_disk(settings_path)
+        except Exception as exc:
+            self.app_settings_status_var.set(f"Reload failed: {exc}")
+            self.messagebox.showerror("Reload Failed", str(exc))
+            return
+        self.controller.settings = loaded
+        self._load_app_settings_into_ui(loaded)
+        msg = "Reloaded config/settings.json from disk. Changes apply on the next run."
+        self.app_settings_status_var.set(msg)
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _on_app_settings_reset(self) -> None:
+        if not self.messagebox.askyesno(
+            "Reset Settings to Defaults",
+            "Reset editable settings in config/settings.json to defaults?\n\n"
+            "Your active model selection, saved models, and calibrations will NOT be deleted.",
+        ):
+            return
+        try:
+            updated = reset_settings_to_defaults(
+                self.controller.settings,
+                active_model_id=self.active_model_id or self.controller.settings.get("profile"),
+            )
+            settings_path = self.controller.repo_root / "config" / "settings.json"
+            save_settings_atomic(settings_path, updated)
+        except Exception as exc:
+            self.app_settings_status_var.set(f"Reset failed: {exc}")
+            self.messagebox.showerror("Reset Failed", str(exc))
+            return
+        self.controller.settings = updated
+        self._load_app_settings_into_ui(updated)
+        msg = "Settings reset to defaults (active model & calibrations preserved). Changes apply on the next run."
+        self.app_settings_status_var.set(msg)
+        self.status_msg_var.set(msg)
         self._append_log("INFO", msg)
 
     # ---------- Quick actions ----------
