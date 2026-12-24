@@ -279,7 +279,7 @@ def build_ui_navigation_guide_text() -> str:
             "",
             "2. Built-in Copy Shortcut (e.g., Duck.ai)",
             "   - Some sites copy the latest reply with a keyboard shortcut such as Ctrl+Shift+C.",
-            "   - Enable 'Click chat input box before copying' so the site receives the shortcut instead",
+            "   - Enable 'Focus chat input box before executing copy steps' so the site receives the shortcut instead",
             "     of the browser opening DevTools.",
             "   - Add: Hotkey (Ctrl+Shift+C) and verify with the Test Copy button.",
             "",
@@ -838,7 +838,7 @@ class GuiController:
             }
         if not cal_path.exists():
             detail_msg = (
-                "state/ahk_calibration.json not found. Run Ctrl+Alt+C in bridge.ahk."
+                f"{cal_path} (or legacy state/ahk_calibration.json) not found. Run Ctrl+Alt+C in bridge.ahk."
                 if self.active_model_id in (None, "gemini", "gemini_firefox")
                 else f"{cal_path} not found. Run Ctrl+Alt+C in bridge.ahk."
             )
@@ -2589,7 +2589,7 @@ class NoKeyAgentGUI:
         self.fresh_btn = ttk.Button(run_btns, text="Fresh", width=12, command=self._on_fresh)
         self.fresh_btn.pack()
 
-        # --- Row 2: Tabbed Live Run / Project Memory / Saved Routines ---
+        # --- Row 2: Tabbed Live Run / Project Memory / Saved Routines / Settings ---
         self.notebook = ttk.Notebook(main)
         self.notebook.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
 

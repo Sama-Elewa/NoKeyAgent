@@ -9,6 +9,7 @@ state/history/
 state/memory/
 state/routines/
 state/orchestrator.heartbeat
+state/ahk_restart.flag
 logs/*.log
 ipc/outgoing.txt
 ipc/incoming.json

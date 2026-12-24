@@ -208,7 +208,7 @@ class TestPhase12DoctorAndLauncher(unittest.TestCase):
         expected = (
             'echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\\path\\to\\folder"] '
             '[--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] '
-            '[--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]'
+            '[--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]'
         )
         for line in usage_lines:
             self.assertEqual(line, expected)

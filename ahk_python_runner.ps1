@@ -8,6 +8,7 @@ param(
     [string]$Mode = "",
     [string]$Workflow = "",
     [string]$Skill = "",
+    [string]$Model = "",
     [switch]$UseMemory,
     [switch]$NoMemory,
     [string]$RunRoutine = "",
@@ -64,6 +65,7 @@ try {
     if ($Mode)      { $pyArgsList += @("--mode", (Format-WinArg $Mode)) }
     if ($Workflow)   { $pyArgsList += @("--workflow", (Format-WinArg $Workflow)) }
     if ($Skill)      { $pyArgsList += @("--skill", (Format-WinArg $Skill)) }
+    if ($Model)      { $pyArgsList += @("--model", (Format-WinArg $Model)) }
     if ($UseMemory)  { $pyArgsList += "--use-memory" }
     if ($NoMemory)   { $pyArgsList += "--no-memory" }
     if ($RunRoutine) { $pyArgsList += @("--run-routine", (Format-WinArg $RunRoutine)) }

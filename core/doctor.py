@@ -238,7 +238,7 @@ def _check_settings_file(
                 name="settings_schema",
                 status="warn",
                 summary="Valid JSON with warning(s): " + "; ".join(warnings),
-                fix="Add \"profile\": \"gemini_firefox\" at the top level of config/settings.json.",
+                fix="Add \"profile\": \"gemini\" (or \"gemini_firefox\") at the top level of config/settings.json.",
             ),
             data,
         )

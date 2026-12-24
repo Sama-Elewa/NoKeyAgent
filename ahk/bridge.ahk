@@ -327,7 +327,7 @@ OnManualCaptureHotkey(*) {
 
     candidate := StripBom(A_Clipboard)
     if (Trim(candidate) = "") {
-        ShowTip("Clipboard is empty. Copy the Gemini reply first, then press Ctrl+Alt+M.", 3500)
+        ShowTip("Clipboard is empty. Copy the AI reply first, then press Ctrl+Alt+M.", 3500)
         return
     }
 

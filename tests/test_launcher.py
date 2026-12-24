@@ -46,7 +46,7 @@ class TestLaunchAgentBat(unittest.TestCase):
         runner = (REPO_ROOT / "ahk_python_runner.ps1").read_text(encoding="utf-8")
         bridge = (REPO_ROOT / "ahk" / "bridge.ahk").read_text(encoding="utf-8")
         self.assertNotIn("-PyArgsRaw", bat)
-        for flag in ("-Gui", "-Workspace", "-Mode", "-Workflow", "-Skill"):
+        for flag in ("-Gui", "-Workspace", "-Mode", "-Workflow", "-Skill", "-Model"):
             self.assertIn(flag, bat)
         self.assertIn("--owner-pid=", runner)
         self.assertIn("OrdinalIgnoreCase", runner)
@@ -143,6 +143,7 @@ class TestLaunchAgentBat(unittest.TestCase):
                 (["--workflow"], 1, "Missing value after --workflow"),
                 (["--workflow", "brainstorm"], 1, "Invalid --workflow value"),
                 (["--skill"], 1, "Missing value after --skill"),
+                (["--model"], 1, "Missing value after --model"),
                 (["--list-skills", "--skill", "folder_brief"], 1, "cannot be combined with --skill"),
                 (["--workspace", str(base / "missing_dir")], 1, "Workspace folder does not exist"),
                 (["--bogus"], 1, "Unknown argument"),

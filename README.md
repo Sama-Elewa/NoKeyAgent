@@ -6,11 +6,11 @@ No API keys are required. AutoHotkey handles only window focus, pasting prompts,
 
 ## New Here? Start With This
 
-NoKeyAgent lets a web-based AI chat work with files and commands in a folder on your Windows computer. It sends prompts to the browser chat you already use, reads the reply, and runs the AI's requested tools through a local Python program. It does not download or run a local AI model, and it does not need an API key. **Google Gemini in Mozilla Firefox on Windows is the only browser/chat setup included and tested out of the box.**
+NoKeyAgent lets a web-based AI chat work with files and commands in a folder on your Windows computer. It sends prompts to the browser chat you already use, reads the reply, and runs the AI's requested tools through a local Python program. It does not download or run a local AI model, and it does not need an API key. Built-in model templates are included for `gemini`, `gemini_click`, `chatgpt`, `copilot`, and `duck_ai` (plus legacy alias `gemini_firefox`); **Google Gemini in Mozilla Firefox on Windows is currently the only setup tested end-to-end live.**
 
 ### First Run
 
-1. **Install the prerequisites:** Windows 10 or 11, Python 3.10 or newer, AutoHotkey v2, and Firefox. Sign in to Google Gemini in Firefox and leave its chat tab open. See [Prerequisites](#prerequisites) for details.
+1. **Install the prerequisites:** Windows 10 or 11, Python 3.10 or newer, AutoHotkey v2, and a desktop browser (Mozilla Firefox with Google Gemini is the tested default). Sign in to your web AI chat and leave its chat tab open. See [Prerequisites](#prerequisites) for details.
 2. **Get the project:** Clone this repository or download and extract its ZIP file. Open the project folder in File Explorer.
 3. **Choose what the AI can work on:** By default, its file tools are limited to the repository's `workspace/` folder. To work on another existing folder, use the `--workspace "D:\path\to\your\project"` launch option. Keep the NoKeyAgent program files outside the chosen workspace.
 4. **Write your task:** Open `ipc\task.txt` and enter what you want the AI to do. For example: `Summarize the Python files in this folder and suggest improvements.`
@@ -18,10 +18,10 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
    ```bat
    launch_agent.bat --fresh --mode guarded
    ```
-   The `guarded` mode lets the AI inspect files automatically but asks before it changes files or runs commands. Before your first task, focus the Gemini browser window and press **`Ctrl+Alt+C`** for each of the two calibration steps shown by the tooltips: first hover over the chat input, then (while Gemini is idle) hover over its Stop/Send button area. When calibration is complete, focus the Gemini window and press **`Ctrl+Alt+S`** to start the task.
-6. **Stay with the run:** Leave the mouse and keyboard alone while NoKeyAgent enters prompts and copies replies. Review approval prompts in the console when using `guarded` mode. The run finishes when the AI is done, or pauses for your answer if it asks a question. For a new browser chat thread, open that thread in Gemini and start NoKeyAgent with `--fresh` again.
+   The `guarded` mode lets the AI inspect files automatically but asks before it changes files or runs commands. Before your first task, focus your chat browser window and press **`Ctrl+Alt+C`** for each dynamic calibration step shown by the tooltips (`2 + click_point` steps from the active model's `copy_steps`: chat input box, idle Stop/Send pixel, and any `click_point` labels). When calibration is complete, focus the chat window and press **`Ctrl+Alt+S`** to start the task (or click **Start** in the GUI, which auto-triggers when calibrated).
+6. **Stay with the run:** Leave the mouse and keyboard alone while NoKeyAgent enters prompts and copies replies. Review approval prompts in the console when using `guarded` mode. The run finishes when the AI is done, or pauses for your answer if it asks a question. For a new browser chat thread, open that thread in your browser and start NoKeyAgent with `--fresh` again.
 
-**Prefer a window instead of the console?** Run `launch_agent.bat --gui`. The GUI lets you choose a workspace, task, workflow, permission mode, and skill, and provides live run status, calibration, project memory, saved routines, logs, and run history/undo.
+**Prefer a window instead of the console?** Run `launch_agent.bat --gui`. The 4-tab GUI (**Live Run View**, **Project Memory**, **Saved Routines**, **Settings**) lets you choose a workspace, task, workflow, permission mode, and skill; run a sequential task queue; configure model templates, `copy_steps`, and `config\settings.json` with **Test Copy**; and manage calibration, memory, routines, logs, and run history/undo.
 
 **Before allowing changes:** `run_command` runs real commands with your Windows user privileges. Start with `guarded` (or `read_only` if you only want inspection), use a workspace you are comfortable letting the AI access, and review the [Safety Notes](#safety-notes).
 
@@ -29,13 +29,14 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 
 - **Zero-API local tool loop:** Drive a browser chat session with a structured JSON tool protocol (`list_dir`, `search_files`, `read_file`, `write_file`, `replace_in_file`, `run_command`, `ask_user`, `finish`).
 - **Portable out of the box:** Paths in `config/settings.json`, `ahk/bridge.ahk`, and `launch_agent.bat` resolve automatically relative to the repository folder.
-- **Keyboard-based Copy support:** Uses `Shift+Tab` x3 + `Enter` from the chat input box by default, so variable-height responses never break Copy button targeting. Pixel-click Copy mode is still available.
-- **2-step calibration:** `Ctrl+Alt+C` captures only the chat input bar and idle Stop/Send pixel (restarting if you switch windows mid-calibration), with no scrolling or empty-area clicks.
+- **Multi-model templates & composable `copy_steps`:** Bundles `gemini` (default keyboard copy: `Shift+Tab` x3 -> `Enter`), `gemini_click`, `chatgpt`, `copilot`, and `duck_ai` (plus legacy alias `gemini_firefox`). Models define ordered `copy_steps` (`click_point`, `wait`, `key_repeat`, `hotkey`), editable in **Settings -> Model & Navigation** and testable live with **Test Copy**.
+- **Dynamic `Ctrl+Alt+C` calibration:** Steps through `2 + click_point` prompts from the active model's `copy_steps` (chat input box, idle Stop/Send pixel, then each `click_point` label), saves to `state/calibrations/<model_id>.json` (falling back to `state/ahk_calibration.json` for `gemini`/`gemini_firefox`), and restarts at Step 1 if you switch windows mid-calibration.
 - **Manual clipboard rescue (`Ctrl+Alt+M`):** If someone touches the laptop or auto-copy misses a turn, copy the AI reply manually and press `Ctrl+Alt+M` to cancel any in-flight capture and feed the reply directly into Python (works mid-capture, in `enter`, `blocked waiting`, and `blocked suspended`).
 - **Workspace sandbox:** File paths are restricted to `workspace/` with checks against `..` traversal, absolute escapes, sibling prefix collisions, symlink escapes, null bytes, and reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
 - **Windows-safe sanitization & atomic IPC:** All IPC writes use `.tmp` + atomic replace (`os.replace` / `FileMove`). Strips UTF-8 BOMs and invisible characters, extracts balanced JSON objects from fenced replies (even when JSON strings contain inner triple backticks), and writes `.bat`/`.cmd` files with CRLF endings while keeping all other files on LF.
 - **7-state orchestrator & circuit breakers:** Tracks `first_run`, turn count, consecutive errors, sandbox violations, and timeouts.
-- **Desktop control GUI:** Choose a workspace, task, workflow, permission mode, and skill; monitor live status and logs; calibrate the browser; and manage memory, saved routines, and run history/undo.
+- **4-tab desktop control GUI:** Manage runs and a sequential task queue (**Live Run View**), workspace notes (**Project Memory**), reusable recipes (**Saved Routines**), and model templates, copy steps, permissions, limits, and paths (**Settings**).
+- **Sequential task queue:** Run multiple tasks in order from **Live Run View** (`state/task_queue.json`). Earlier queued tasks clear `state/session.json`, inject a standalone-task notice, and continue without exiting AHK; only the final task triggers full exit.
 - **Optional project memory:** Keep editable, workspace-specific notes outside the project folder and opt in to including a size-limited copy in the initial prompt.
 - **Reusable saved routines:** Save task templates with a workspace, workflow, permission preset, optional skill, and memory setting, then explicitly launch them from the CLI or GUI.
 - **Undo and run history:** Inspect prior runs, restore pre-edit backups, and remove newly created files that have not been modified since the run.
@@ -45,26 +46,32 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 ```text
 .
 |-- ahk/
-|   |-- bridge.ahk               # AutoHotkey v2 UI glue, hotkeys, calibrator, status poller
-|   `-- profiles/                # Browser/site UI selector profiles
-|       `-- gemini_firefox.json  # Tested default: Google Gemini in Mozilla Firefox
+|   |-- bridge.ahk               # AutoHotkey v2 UI glue, hotkeys, dynamic calibrator, status poller
+|   `-- profiles/                # Built-in model/browser templates (6 files)
+|       |-- chatgpt.json         # ChatGPT template
+|       |-- copilot.json         # Microsoft Copilot template
+|       |-- duck_ai.json         # Duck.ai template (Ctrl+Shift+C, focus input first)
+|       |-- gemini.json          # Tested default: Google Gemini (Keyboard)
+|       |-- gemini_click.json    # Google Gemini (Scroll + Copy Click)
+|       `-- gemini_firefox.json  # Legacy alias -> gemini
 |-- config/
-|   `-- settings.json            # Portable paths, limits, active profile, orchestrator & AHK settings
-|-- core/
+|   `-- settings.json            # Portable paths, limits, active profile, permissions, memory, history & AHK
+|-- core/                        # 16 .py files (including __init__.py)
 |   |-- __init__.py
 |   |-- doc_reader.py            # Optional read-only .docx / .pdf text extraction
-|   |-- doctor.py                # Local environment, schema, profile, calibration & IPC diagnostics
-|   |-- gui.py                   # Lightweight tkinter desktop control window
+|   |-- doctor.py                # Local environment, schema, model, copy_steps & calibration diagnostics
+|   |-- gui.py                   # 4-tab tkinter desktop control window
 |   |-- history.py               # Pre-edit backups, created-file manifest, JSONL ledger & undo
 |   |-- main.py                  # Orchestrator entry point
 |   |-- memory.py                # Opt-in, workspace-specific Markdown project memory
 |   |-- permissions.py           # Permission presets, overrides & inline console approvals
-|   |-- profiles.py              # Browser profile loader, validator & override merge logic
+|   |-- profiles.py              # Model templates, copy_steps validator, overrides & calibration paths
 |   |-- routines.py              # Validation and management for saved manual routines
 |   |-- sandbox.py               # WorkspaceSandbox path enforcement
 |   |-- sanitizer.py             # BOM/invisible stripping, JSON extraction, atomic I/O
 |   |-- skills.py                # Declarative skill loader, validator & summaries
 |   |-- state_machine.py         # 7-state execution loop & IPC handshake
+|   |-- task_queue.py            # Sequential task queue persistence & state transitions
 |   `-- tools.py                 # ToolDispatcher & payload schema validation
 |-- skills/                      # Built-in declarative skills (skill.json + prompt.md)
 |   |-- debug_project/
@@ -79,18 +86,22 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 |   |-- status.json              # Python <-> AHK command handshake (runtime)
 |   `-- ahk_event.json           # Hotkey event channel (runtime)
 |-- docs/
-|   `-- roadmap.md               # Implemented milestones and deferred design notes
+|   `-- roadmap.md               # Phases 8-12 Implemented; Scheduled Background Tasks Deferred
 |-- logs/
 |   `-- agent.log                # Timestamped orchestrator log (runtime)
 |-- state/
-|   |-- ahk_calibration.json     # Locked window hwnd, coordinates, idle pixel (runtime)
+|   |-- ahk_calibration.json     # Legacy fallback calibration for gemini/gemini_firefox (runtime)
+|   |-- ahk_runtime.json         # Exported merged runtime config read by bridge.ahk (gitignored)
 |   |-- backups/                 # Per-run pre-edit snapshots & manifest.json (gitignored)
+|   |-- calibrations/            # Per-model calibration JSONs (<model_id>.json, gitignored)
 |   |-- history/                 # Per-run JSONL tool ledger logs (gitignored)
 |   |-- memory/                  # Optional workspace-specific Markdown notes (gitignored)
+|   |-- models/                  # User model overrides & custom templates (gitignored)
 |   |-- orchestrator.heartbeat   # Live orchestrator heartbeat checked by AHK (gitignored)
 |   |-- routines/                # Saved manual task routines (gitignored)
-|   `-- session.json             # Turn, first_run, error counters, context (runtime)
-|-- tests/                       # Unit test suite (12 modules; unittest discover -s tests)
+|   |-- session.json             # Turn, first_run, error counters, context (runtime)
+|   `-- task_queue.json          # Sequential task queue state (gitignored)
+|-- tests/                       # Unit test suite (16 test modules + __init__.py, 17 .py files total; includes test_phase9_task_queue.py..test_phase12_settings.py)
 |-- workspace/                   # Sandboxed root directory accessible to the AI
 |-- ahk_python_runner.ps1        # Starts and stops AHK v2 and Python together
 |-- launch_agent.bat             # Auto-detects AHK v2 & Python and launches CLI or --gui
@@ -103,7 +114,7 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 - **Windows 10 / 11**
 - **Python 3.10+** (tested with Python 3.12 via MSYS2 MinGW64)
 - **AutoHotkey v2.0** (`AutoHotkey64.exe`)
-- **Desktop browser** logged into a supported web AI chat UI — currently only the **`gemini_firefox`** profile (Google Gemini in Mozilla Firefox on Windows) is included and tested. Other browsers or chat UIs are not claimed to work out of the box and require adding/tuning a custom profile plus recalibration.
+- **Desktop browser** logged into a web AI chat UI — built-in model templates are included for **`gemini`**, **`gemini_click`**, **`chatgpt`**, **`copilot`**, and **`duck_ai`** (plus legacy alias **`gemini_firefox`**), though **Google Gemini in Mozilla Firefox on Windows** is currently the only setup tested end-to-end live. Calibrate other models with `Ctrl+Alt+C` and verify them with **Test Copy** in the GUI.
 
 ## Setup
 
@@ -152,20 +163,21 @@ python "core\main.py"
 
 ### Calibrate (`Ctrl+Alt+C`)
 
-Hover over the target browser window and press `Ctrl+Alt+C` at each step. Tooltips guide you through the exact count:
+Calibration is dynamic: `Ctrl+Alt+C` walks through **`2 + click_point`** steps derived from the active model's `copy_steps`. Hover over the target browser window and follow the tooltips:
 
 1. **Step 1 — Chat input box:** Hover over the prompt input box and press `Ctrl+Alt+C`. Saves `chat_hwnd`, `chat_window_title_hint`, `chat_input_x`, and `chat_input_y`.
-2. **Step 2 — Idle Stop/Send pixel:** Make sure the model is **idle**, hover over the Stop/Send button area, and press `Ctrl+Alt+C`. Saves `stop_btn_x`, `stop_btn_y`, and `stop_btn_idle_color`, finishing calibration (**2/2**) and preserving any `copy_btn_x`/`copy_btn_y` configured for `click` mode.
+2. **Step 2 — Idle Stop/Send pixel:** Make sure the model is **idle**, hover over the Stop/Send button area, and press `Ctrl+Alt+C`. Saves `stop_btn_x`, `stop_btn_y`, and `stop_btn_idle_color`.
+3. **Steps 3..N — Each `click_point` in `copy_steps` (dynamic):** If the active model includes `click_point` steps (for example, `gemini_click`), tooltips prompt you for each step's label in order and save its coordinates. Models without `click_point` steps finish immediately after Step 2.
 
-> **Using `copy_mode: "click"`?** `Ctrl+Alt+C` only captures Steps 1–2. Set `copy_btn_x` and `copy_btn_y` manually in `config\settings.json` (under `ahk`) or `state\ahk_calibration.json`.
+Per-model calibrations are saved to `state\calibrations\<model_id>.json` (falling back to legacy `state\ahk_calibration.json` for `gemini`/`gemini_firefox` when no per-model file exists). Recalibrating over a new browser window updates the active model's calibration file and reloads the config; switching windows mid-calibration restarts at Step 1. Run `launch_agent.bat --fresh` (or click **Fresh** / delete `state\session.json`) when switching to a brand-new chat thread.
 
-Recalibrating over a new browser window automatically overwrites `state\ahk_calibration.json` and reloads the config. Run `launch_agent.bat --fresh` (or delete `state\session.json`) when switching to a brand-new chat thread.
+Use **Test Copy** under **Settings -> Model & Navigation** in the GUI to verify the copy pipeline live before starting a run.
 
 ### Run the Loop
 
-1. Confirm the task instructions are saved in `ipc\task.txt`.
-2. Focus the target window (captured as `enter_context`) and press **`Ctrl+Alt+S`**.
-3. Leave mouse and keyboard idle while AHK pastes `ipc\outgoing.txt`, waits for the Stop pixel to return to idle, re-activates the window, copies the reply via `Shift+Tab` x3 + `Enter` (no scrolling or empty-area clicks), and writes `ipc\incoming.json`.
+1. Confirm the task instructions are saved in `ipc\task.txt` (or enter it in the GUI).
+2. In the GUI, click **Start** (auto-triggers `ipc\ahk_event.json` when calibrated). For CLI or manual triggering, focus the target window (captured as `enter_context`) and press **`Ctrl+Alt+S`**.
+3. Leave mouse and keyboard idle while AHK pastes `ipc\outgoing.txt`, waits for generation to finish (default `match_idle`: until the Stop pixel matches its idle color), re-activates the window, executes the active model's `copy_steps` (default `gemini`: `Shift+Tab` x3 -> `Enter`), and writes `ipc\incoming.json`.
 4. Python validates the JSON, runs all tool calls in `workspace/`, logs results to `logs\agent.log`, and sends `tool_results` back until the model calls `finish` or `ask_user`.
 
 ## Hotkeys
@@ -175,7 +187,7 @@ Defined at the top of `ahk\bridge.ahk`:
 | Hotkey | Action |
 | :--- | :--- |
 | `Ctrl+Alt+S` | **Trigger / Resume:** Captures `enter_context` in `enter`, or resumes from `ready suspended`, `blocked waiting`, and `blocked suspended`. |
-| `Ctrl+Alt+C` | **Calibrate:** 2-step wizard (chat input bar + idle Stop/Send pixel). Restarts at Step 1 if you switch windows mid-calibration. |
+| `Ctrl+Alt+C` | **Calibrate:** Dynamic wizard (`2 + click_point` steps from the active model's `copy_steps`: chat input, idle Stop/Send pixel, then each `click_point` label). Saves to `state\calibrations\<model_id>.json` (legacy fallback `state\ahk_calibration.json` for `gemini`/`gemini_firefox`) and restarts at Step 1 if you switch windows mid-calibration. |
 | `Ctrl+Alt+M` | **Manual capture:** Writes your current clipboard to `ipc\incoming.json`, cancels any in-flight auto-copy, and emits `manual_capture` (`enter`, `blocked waiting`, `blocked suspended`, or during active capture). |
 | `Ctrl+Alt+R` | **Safety restart:** Signals Python to reset error counters and return to `enter`, then reloads `bridge.ahk`. |
 | `Ctrl+Alt+Q` | **Safety quit:** Signals Python to exit and closes `bridge.ahk`. |
@@ -190,7 +202,7 @@ Defined at the top of `ahk\bridge.ahk`:
 | `process` | Extracts/validates JSON, runs tool calls sequentially, tracks circuit breakers (`max_turns`, `max_consecutive_errors`, sandbox violations), and sends `tool_results` back. |
 | `blocked waiting` | Paused on `ask_user`. Edit `ipc\outgoing.txt` with your answer and press `Ctrl+Alt+S`, or copy a reply and press `Ctrl+Alt+M`. |
 | `blocked suspended` | Paused on capture failure, timeout, or circuit breaker. Inspect the tooltip / `logs\agent.log`, then press `Ctrl+Alt+S` to retry or `Ctrl+Alt+M` to rescue with clipboard text. |
-| `exit` | Reached on `finish` or `Ctrl+Alt+Q`. Sends `quit_ahk` if `quit_ahk_on_finish` is `true`, otherwise `notify`. |
+| `exit` | Reached on `finish` or `Ctrl+Alt+Q`. For sequential task queues, `finish` only enters true exit (and sends `quit_ahk` when `quit_ahk_on_finish` is `true`) after the final queued task; earlier queued tasks delete `state\session.json`, inject the standalone-task notice (`"Previous task is finished; treat this as a new standalone task."`), and continue with `quit_ahk_on_exit=False`. For standalone runs, sends `quit_ahk` if `quit_ahk_on_finish` is `true`, otherwise `notify`. |
 
 ## Tool Protocol & Available Tools
 
@@ -249,9 +261,6 @@ All paths default to relative values resolved against the repository root (`"."`
     "start_appear_timeout_ms": 10000,
     "response_timeout_ms": 180000,
     "post_stop_delay_ms": 250,
-    "copy_focus_step_delay_ms": 120,
-    "copy_activate_key": "Enter",
-    "copy_activate_delay_ms": 120,
     "copy_retries": 3,
     "clip_wait_sec": 3.0,
     "paste_settle_ms": 150,
@@ -261,22 +270,31 @@ All paths default to relative values resolved against the repository root (`"."`
 }
 ```
 
-### Browser Profiles (`ahk\profiles\`)
+### Model Templates & Browser Profiles (`ahk\profiles\` & `state\models\`)
 
-Browser and UI selector defaults live in `ahk\profiles\<name>.json` and are selected via the top-level `profile` key in `config\settings.json`. Both `core\main.py` and `ahk\bridge.ahk` merge settings with strict precedence:
+Built-in model templates live in `ahk\profiles\<model_id>.json` and define composable `copy_steps` (`click_point`, `wait`, `key_repeat`, `hotkey`), window hints, stop detection, and send method. The top-level `profile` key in `config\settings.json` picks the default model (and both `launch_agent.bat` and `core\main.py` accept `--model <MODEL_ID>`). Effective settings merge in strict order:
 
-1. Built-in defaults
-2. `ahk\profiles\<profile>.json` (selectors: `chat_window_title_hint`, `stop_detect_mode`, `copy_mode`, `copy_focus_key`, `copy_focus_steps`, `send_method`)
-3. `config\settings.json` -> `ahk` (optional local overrides)
-4. `state\ahk_calibration.json` (highest priority)
+1. Built-in defaults (`DEFAULT_AHK_CONFIG` in `core\profiles.py`)
+2. Built-in template `ahk\profiles\<model_id>.json` (legacy `gemini_firefox` aliases to `gemini`)
+3. User override or custom model in `state\models\<model_id>.json`
+4. `config\settings.json` -> `ahk` (optional local overrides)
+5. Exported runtime snapshot `state\ahk_runtime.json` (merged snapshot of layers 1-4 written for `ahk\bridge.ahk`; bridge falls back to `config\settings.json` + profile if absent)
+6. Per-model calibration `state\calibrations\<model_id>.json` (highest priority; falls back to legacy `state\ahk_calibration.json` for `gemini`/`gemini_firefox` when no per-model file exists)
 
-**Currently supported & tested profile:**
+**Built-in model templates (6 files in `ahk\profiles\`):**
 
-| Profile | Browser | Web UI | Notes |
-| :--- | :--- | :--- | :--- |
-| `gemini_firefox` | Mozilla Firefox (Windows) | Google Gemini | Default profile (`keyboard` copy via `Shift+Tab` x3 -> `Enter` from chat input, `match_idle` stop detection). |
+| Model ID | Notes & Live Test Status |
+| :--- | :--- |
+| `gemini` | Default Google Gemini template (`keyboard` copy via `Shift+Tab` x3 -> `Enter`, `match_idle` stop detection). **Only setup tested end-to-end live** (Mozilla Firefox on Windows). |
+| `gemini_click` | Alternative Google Gemini template using `click_point` copy steps calibrated via `Ctrl+Alt+C`. Not tested end-to-end live as the default. |
+| `chatgpt` | Built-in ChatGPT template. Not tested end-to-end live — calibrate with `Ctrl+Alt+C` and verify with **Test Copy**. |
+| `copilot` | Built-in Microsoft Copilot template. Not tested end-to-end live — calibrate with `Ctrl+Alt+C` and verify with **Test Copy**. |
+| `duck_ai` | Built-in Duck.ai template (`Ctrl+Shift+C` with `focus_input_before_copy: true` so the shortcut targets Duck.ai rather than browser DevTools). Not tested end-to-end live — calibrate with `Ctrl+Alt+C` and verify with **Test Copy**. |
+| `gemini_firefox` | Legacy compatibility alias that resolves to `gemini` (and falls back to `state\ahk_calibration.json`). |
 
-Other browsers (Chrome, Edge, Brave, etc.) and other web chat UIs are **not** bundled or verified yet. To experiment with another UI, copy `ahk\profiles\gemini_firefox.json` to a new filename, adjust the selector keys, point `"profile"` to it in `config\settings.json`, run `python core\main.py --doctor`, and recalibrate with `Ctrl+Alt+C`.
+- **Click-based Copy caveat:** Fixed-coordinate Copy button clicks can miss on very short Turn-1 replies where the button sits higher up.
+- **Duck.ai focus requirement:** Keep **Focus chat input box before executing copy steps** enabled so `Ctrl+Shift+C` is handled by Duck.ai instead of opening browser DevTools.
+- **Customizing models:** Use **Settings -> Model & Navigation** (**New Model...**, visual **Copy Steps Pipeline** builder, **Save Changes**, **Apply & Reload Bridge**, **Test Copy**) instead of editing built-in JSON files by hand.
 
 ### Connection Health Status (`ipc\status.json`)
 
@@ -284,7 +302,7 @@ Both `core\state_machine.py` and `ahk\bridge.ahk` write explicit `health`, `heal
 
 | Health State | Meaning |
 | :--- | :--- |
-| `uncalibrated` | `state\ahk_calibration.json` is missing or required coordinates (`chat_input_x/y`, or `copy_btn_x/y` in `click` mode) are `(0, 0)`. |
+| `uncalibrated` | `state\calibrations\<model_id>.json` (or legacy `state\ahk_calibration.json` for `gemini`/`gemini_firefox`) is missing, or required points (`chat_input_x/y`, `stop_btn_x/y`, or any `click_point` step in `copy_steps`) are missing / `(0, 0)`. |
 | `window_missing` | The locked `chat_hwnd` and fallback `chat_window_title_hint` do not match any open window. |
 | `ready` | Calibration exists and the target chat window is detected (resets after a successful capture, manual rescue, or recalibration). |
 | `busy` | `send_and_capture` is actively pasting, waiting for generation, or copying a reply. |
@@ -298,7 +316,7 @@ Run local pre-flight checks without modifying repository files:
 python core\main.py --doctor
 ```
 
-Checks Python version (`3.10+`), `config\settings.json` schema, repo-relative paths, the active profile JSON, optional document dependencies (`python-docx`, `pypdf`), `state\ahk_calibration.json` presence/age/non-zero coordinates, `ipc\prompt_init.txt` presence/non-empty content, and the last reported `status.json` health state. Prints concrete fix steps for each warning/failure and exits non-zero (`1`) only on hard errors.
+Checks Python version (`3.10+`), `config\settings.json` schema, repo-relative paths, active model resolution (including `state\models\` overrides and `gemini_firefox` -> `gemini` aliasing), `copy_steps` validation, optional document dependencies (`python-docx`, `pypdf`), per-model calibration completeness (presence/age, `chat_input`, `stop_btn`, and missing `click_point` labels/ids), `ipc\prompt_init.txt` presence/non-empty content, and the last reported `status.json` health state. Prints concrete fix steps for each warning/failure and exits non-zero (`1`) only on hard errors.
 
 ### Permissions & Inline Approvals (`permissions`)
 
@@ -349,7 +367,24 @@ Start the desktop control window alongside the AutoHotkey bridge:
 launch_agent.bat --gui
 ```
 
-In the GUI, choose the workspace, task, workflow (`Ask`, `Plan`, or `Do`), permission mode, and optional skill before starting a run. The **Live Run View** shows the current state, turn, workspace boundary, plan/step, and log output. The other tabs let you edit optional project memory and save, load, run, or delete manual routines. Quick actions include calibration, diagnostics, log access, run history, and undo. The GUI starts a run automatically when calibration is available; otherwise calibrate the browser first.
+The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, and **`Start`**, **`Stop`**, and **`Fresh`**. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume and **`Ctrl+Alt+M`** as manual clipboard rescue).
+
+The GUI is organized into **4 tabs**:
+
+1. **`Live Run View`:**
+   - **Task Queue** (sequential execution persisted in `state\task_queue.json`; each queued task deletes `state\session.json` to start in a fresh session, injects `"Previous task is finished; treat this as a new standalone task."` on subsequent tasks, and exits AHK only after the final task). Controls: **`Add`**, **`Edit`**, **`Remove`**, **`Up`**, **`Down`**, **`Clear Done`**, **`Clear`**, **`Auto-advance`** (default on), **`Pause after current`**, **`Run Queue`**, plus failure/pause recovery banner buttons **`Retry`**, **`Skip`**, and **`Stop Queue`**.
+   - **Current Plan / Step**
+   - **Log Output**
+2. **`Project Memory`:** View, edit, and save workspace-specific Markdown notes under `state\memory\`.
+3. **`Saved Routines`:** Save, load, run, or delete manual task routines under `state\routines\`.
+4. **`Settings` (scrollable):**
+   - **Model & Navigation:** Active model selector, **`Apply & Reload Bridge`**, **`New Model...`**, **`Test Copy`**, **`Refresh`**, **`Focus chat input box before executing copy steps`**, template fields (Display Name, Window Title Hint, Stop Detect Mode, Send Method), visual **`Copy Steps Pipeline`** builder, **`How to Find Copy Steps...`**, **`Advanced JSON`** toggle, **`Save Changes`**, and **`Reset / Delete Override`**. **`Test Copy`** sends `test_copy` to AHK and previews up to **300 chars** in the GUI (**400 chars** from AHK) while restoring the prior clipboard unless cancelled.
+   - **Permissions & Safety:** Permission preset and per-tool overrides.
+   - **Limits & Memory:** Turn/error/tool/timeout/read/output limits, default Project Memory toggle, Memory Max Chars, and History Max Runs Kept.
+   - **Advanced Timing & Paths** (collapsible): Timing and enter trigger options plus read-only `paths.*` display.
+   - **Footer (`config\settings.json`):** **`Save Settings`**, **`Reload from Disk`**, **`Reset Settings to Defaults`**.
+
+Bottom **Quick Actions** bar: **`Undo Last Run`**, **`History`**, **`Open Logs`**, **`Run Doctor`**, and **`Calibrate...`**.
 
 ### Project Memory
 
@@ -366,7 +401,7 @@ The `--workspace` option should identify the same folder whose notes you want to
 
 ### Saved Manual Routines
 
-Save a task setup from the GUI's **Saved Routines** tab, including its task template, workspace, workflow, permission preset, optional skill, and memory choice. Routines are stored under `state\routines\` and run only when you explicitly select **Run Selected Routine** in the GUI or invoke them from the command line:
+Save a task setup from the GUI's **Saved Routines** tab, including its task template, workspace, workflow, permission preset, optional skill, optional model template, and memory choice. Routines are stored under `state\routines\` and run only when you explicitly select **Run Selected Routine** in the GUI or invoke them from the command line:
 
 ```bat
 python core\main.py --list-routines
@@ -403,19 +438,10 @@ Other top-level sections:
 - **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `needs_attention_failures`, `auto_exit_on_finish`.
 - **`limits`:** `max_turns`, `max_consecutive_errors`, `max_tool_calls_per_turn`, command timeouts, stdout/stderr truncation limits, `max_file_read_lines`, `max_list_dir_entries`, `max_list_dir_depth`.
 
-### Sequential Task Queue, Multi-Model Templates & 4-Tab GUI (Phases 9–12)
-
-- **Sequential Task Queue (`core\task_queue.py`):** Run multiple tasks in order from the GUI's **Live Run View** (`state\task_queue.json`). Each task deletes `state\session.json` to start in a fresh session, supports **Auto-advance** (default on) and **Pause after current**, injects a standalone-task note on task 2+, and exits AHK only after the final task completes.
-- **Multi-Model Templates & Per-Model Calibrations (`core\profiles.py`):** Built-in templates include `gemini`, `gemini_click`, `chatgpt`, `copilot`, and `duck_ai` (plus legacy alias `gemini_firefox`). Models define composable `copy_steps` (`click_point`, `wait`, `key_repeat`, `hotkey`). Per-model calibrations live in `state\calibrations\<model_id>.json` (falling back to `state\ahk_calibration.json` for `gemini`/`gemini_firefox`), and user overrides live in `state\models\`.
-- **Dynamic `Ctrl+Alt+C` Calibration & `test_copy`:** The calibration wizard steps through the active model's `click_point` entries dynamically. Use **Test Copy** in the GUI **Settings** tab to verify the copy pipeline live.
-  - *Click-based Copy note:* Fixed-coordinate Copy button clicks can miss on very short Turn-1 replies where the button sits higher up.
-  - *Duck.ai focus note:* Enable "Focus chat input box before executing copy steps" so `Ctrl+Shift+C` is handled by Duck.ai instead of opening browser DevTools.
-- **4-Tab Zero-JSON GUI:** **Live Run View**, **Project Memory**, **Saved Routines**, and **Settings** (covering **Model & Navigation**, **Permissions & Safety**, **Limits & Memory**, and collapsible **Advanced Timing & Paths** with read-only `paths.*` and atomic Save / Reload / Reset).
-
 ## Troubleshooting
 
-- **Wrong window gets pasted into (or nothing happens):** `bridge.ahk` locks onto `chat_hwnd` in `state\ahk_calibration.json` first, falling back to `chat_window_title_hint`. Run `Ctrl+Alt+C` on the window you want to target (keep that chat as the active tab). Closing and reopening a browser window changes its `hwnd`.
-- **Keyboard Copy misses the Copy button:** Adjust `copy_focus_steps` (e.g., `2` or `4`) in `ahk\profiles\gemini_firefox.json` (or override it under `ahk` in `config\settings.json`) and press `Ctrl+Alt+R`.
+- **Wrong window gets pasted into (or nothing happens):** `bridge.ahk` locks onto `chat_hwnd` in `state\calibrations\<model_id>.json` first (legacy fallback `state\ahk_calibration.json` for `gemini`/`gemini_firefox`), then falls back to `chat_window_title_hint`. Run `Ctrl+Alt+C` on the window you want to target (keep that chat as the active tab). Closing and reopening a browser window changes its `hwnd`.
+- **Copy steps miss the Copy button (or wrong shortcut fires):** Open **Settings -> Model & Navigation**, adjust the active model's **Copy Steps Pipeline** (or toggle **Focus chat input box before executing copy steps** — required for Duck.ai's `Ctrl+Shift+C`), click **Save Changes** and **Apply & Reload Bridge**, then verify live with **Test Copy**. If you use `click_point` steps, rerun `Ctrl+Alt+C` when moving/resizing the browser window; note fixed-coordinate Copy clicks can also miss on very short Turn-1 replies where the button sits higher up.
 - **Auto-copy failed or someone moved the mouse:** Copy the latest AI reply in the browser and press `Ctrl+Alt+M` to feed it directly into `ipc\incoming.json` and continue without re-sending the prompt.
 - **`protocol_error` on valid-looking JSON:** Make sure `ipc\prompt_init.txt` requires a triple-backtick `json` fence, and confirm `core\sanitizer.py` uses balanced-brace extraction rather than a non-greedy regex.
 

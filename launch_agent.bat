@@ -13,6 +13,7 @@ set "WORKSPACE_DIR="
 set "MODE="
 set "WORKFLOW="
 set "SKILL="
+set "MODEL="
 set "LIST_SKILLS=0"
 set "USE_MEMORY=0"
 set "NO_MEMORY=0"
@@ -63,6 +64,13 @@ if /i "%~1"=="--skill" (
     shift
     goto parse_args
 )
+if /i "%~1"=="--model" (
+    if "%~2"=="" goto err_missing_model
+    set "MODEL=%~2"
+    shift
+    shift
+    goto parse_args
+)
 if /i "%~1"=="--use-memory" (
     set "USE_MEMORY=1"
     shift
@@ -81,37 +89,43 @@ if /i "%~1"=="--run-routine" (
     goto parse_args
 )
 echo [ERROR] Unknown argument: "%~1"
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_ws
 echo [ERROR] Missing path after --workspace.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_mode
 echo [ERROR] Missing value after --mode.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_workflow
 echo [ERROR] Missing value after --workflow.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_skill
 echo [ERROR] Missing value after --skill.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+pause
+exit /b 1
+
+:err_missing_model
+echo [ERROR] Missing value after --model.
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
 :err_missing_routine
 echo [ERROR] Missing value after --run-routine.
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -186,7 +200,7 @@ if /i "%MODE%"=="read_only" (
     goto workflow_check
 )
 echo [ERROR] Invalid --mode value: "%MODE%" (expected auto, guarded, or read_only)
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -205,7 +219,7 @@ if /i "%WORKFLOW%"=="do" (
     goto args_ready
 )
 echo [ERROR] Invalid --workflow value: "%WORKFLOW%" (expected ask, plan, or do)
-echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
+echo Usage: launch_agent.bat [--fresh] [--gui] [--workspace "C:\path\to\folder"] [--mode auto^|guarded^|read_only] [--workflow ask^|plan^|do] [--skill ^<name^>] [--model ^<id^>] [--use-memory^|--no-memory] [--run-routine ^<name^>] [--list-skills]
 pause
 exit /b 1
 
@@ -321,6 +335,7 @@ if defined WORKSPACE_DIR echo [INFO] Workspace: "%WORKSPACE_DIR%"
 if defined MODE echo [INFO] Mode: %MODE%
 if defined WORKFLOW echo [INFO] Workflow: %WORKFLOW%
 if defined SKILL echo [INFO] Skill: %SKILL%
+if defined MODEL echo [INFO] Model: %MODEL%
 if "%USE_MEMORY%"=="1" echo [INFO] Memory: enabled
 if "%NO_MEMORY%"=="1" echo [INFO] Memory: disabled
 if defined RUN_ROUTINE echo [INFO] Routine: %RUN_ROUTINE%
@@ -332,6 +347,7 @@ if defined WORKSPACE_DIR set "RUNNER_ARGS=%RUNNER_ARGS% -Workspace "%WORKSPACE_D
 if defined MODE set "RUNNER_ARGS=%RUNNER_ARGS% -Mode "%MODE%""
 if defined WORKFLOW set "RUNNER_ARGS=%RUNNER_ARGS% -Workflow "%WORKFLOW%""
 if defined SKILL set "RUNNER_ARGS=%RUNNER_ARGS% -Skill "%SKILL%""
+if defined MODEL set "RUNNER_ARGS=%RUNNER_ARGS% -Model "%MODEL%""
 if "%USE_MEMORY%"=="1" set "RUNNER_ARGS=%RUNNER_ARGS% -UseMemory"
 if "%NO_MEMORY%"=="1" set "RUNNER_ARGS=%RUNNER_ARGS% -NoMemory"
 if defined RUN_ROUTINE set "RUNNER_ARGS=%RUNNER_ARGS% -RunRoutine "%RUN_ROUTINE%"
