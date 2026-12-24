@@ -935,9 +935,9 @@ class ToolDispatcher:
         selected = lines[start_line - 1 : actual_end] if start_line <= total_lines else []
         selected_text = "\n".join(selected)
 
-        max_chars = int(self.limits.get("max_output_chars", 6000))
-        head_chars = int(self.limits.get("output_head_chars", 2000))
-        tail_chars = int(self.limits.get("output_tail_chars", 4000))
+        max_chars = int(self.limits.get("max_output_chars", 12000))
+        head_chars = int(self.limits.get("output_head_chars", 4000))
+        tail_chars = int(self.limits.get("output_tail_chars", 8000))
         if len(selected_text) > max_chars:
             selected_text, char_trunc = truncate_text(
                 selected_text, max_chars, head_chars, tail_chars
@@ -1130,9 +1130,9 @@ class ToolDispatcher:
                 stdout_raw, stderr_raw = "", ""
             exit_code = -1
 
-        max_chars = int(self.limits.get("max_output_chars", 6000))
-        head_chars = int(self.limits.get("output_head_chars", 2000))
-        tail_chars = int(self.limits.get("output_tail_chars", 4000))
+        max_chars = int(self.limits.get("max_output_chars", 12000))
+        head_chars = int(self.limits.get("output_head_chars", 4000))
+        tail_chars = int(self.limits.get("output_tail_chars", 8000))
 
         stdout_clean, stdout_trunc = truncate_text(
             strip_bom_and_invisible(stdout_raw), max_chars, head_chars, tail_chars

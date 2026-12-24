@@ -338,9 +338,9 @@ DEFAULT_EDITABLE_SETTINGS: dict[str, Any] = {
         "max_file_read_lines": 400,
         "max_list_dir_entries": 200,
         "max_list_dir_depth": 4,
-        "max_output_chars": 6000,
-        "output_head_chars": 2000,
-        "output_tail_chars": 4000,
+        "max_output_chars": 12000,
+        "output_head_chars": 4000,
+        "output_tail_chars": 8000,
     },
     "memory": {
         "use_memory": False,
