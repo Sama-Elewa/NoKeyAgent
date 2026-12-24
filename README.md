@@ -367,7 +367,7 @@ Start the desktop control window alongside the AutoHotkey bridge:
 launch_agent.bat --gui
 ```
 
-The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, and **`Start`**, **`Stop`**, and **`Fresh`**. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume and **`Ctrl+Alt+M`** as manual clipboard rescue).
+The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, and **`Start`**, **`Stop`**, **`Fresh`**, and **`Manual Capture`**. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume). Clicking **`Manual Capture`** (the GUI equivalent of **`Ctrl+Alt+M`**) stays enabled while running: it reads your clipboard, writes it to `ipc\incoming.json`, and emits `manual_capture` to `ipc\ahk_event.json` (warning if no `{` is found).
 
 The GUI is organized into **4 tabs**:
 

@@ -56,7 +56,7 @@ from core.profiles import (
     resolve_calibration_path,
     save_user_model,
 )
-from core.sanitizer import atomic_write_json, atomic_write_text, safe_read_json, safe_read_text
+from core.sanitizer import atomic_write_json, atomic_write_text, safe_read_json, safe_read_text, strip_bom_and_invisible
 from core.skills import (
     DEFAULT_SKILLS_DIR,
     Skill,
@@ -1224,6 +1224,40 @@ class GuiController:
         atomic_write_text(target, json.dumps(payload, indent=2) + "\n")
         return True
 
+    def send_manual_capture_event(
+        self,
+        clipboard_text: str,
+        *,
+        incoming_path: Path | None = None,
+        event_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Write clipboard text to ipc/incoming.json and emit manual_capture event (equivalent to Ctrl+Alt+M)."""
+        candidate = strip_bom_and_invisible(clipboard_text)
+        if not candidate.strip():
+            return {
+                "ok": False,
+                "error": "Clipboard is empty. Copy the AI reply first, then click Manual Capture.",
+                "chars": 0,
+                "warn_no_brace": False,
+            }
+        inc_target = incoming_path or (self.paths["ipc_dir"] / "incoming.json")
+        ev_target = event_path or (self.paths["ipc_dir"] / "ahk_event.json")
+        inc_target.parent.mkdir(parents=True, exist_ok=True)
+        ev_target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(inc_target, candidate)
+        payload = {
+            "event": "manual_capture",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        atomic_write_json(ev_target, payload)
+        return {
+            "ok": True,
+            "chars": len(candidate),
+            "warn_no_brace": "{" not in candidate,
+            "incoming_path": str(inc_target),
+            "event_path": str(ev_target),
+        }
+
     def start_run(
         self,
         task_text: str,
@@ -1236,6 +1270,7 @@ class GuiController:
         fresh: bool = False,
         use_memory: bool | None = None,
         auto_trigger: bool = True,
+        manual_mode: bool = False,
     ) -> Any:
         """Write ipc/task.txt, construct AgentStateMachine, and run on a background thread."""
         if self.running:
@@ -1280,6 +1315,7 @@ class GuiController:
             on_finish=self.on_finish,
             stop_event=self.stop_event,
             use_memory_override=use_memory,
+            manual_mode=manual_mode,
         )
         self.machine = machine
 
@@ -2580,14 +2616,23 @@ class NoKeyAgentGUI:
 
         run_btns = ttk.Frame(task_frame)
         run_btns.grid(row=0, column=2, sticky="ns")
-        self.start_btn = ttk.Button(run_btns, text="Start", width=12, command=self._on_start)
+        self.start_btn = ttk.Button(run_btns, text="Start", width=14, command=self._on_start)
         self.start_btn.pack(pady=(0, 4))
         self.stop_btn = ttk.Button(
-            run_btns, text="Stop", width=12, command=self._on_stop, state=tk.DISABLED
+            run_btns, text="Stop", width=14, command=self._on_stop, state=tk.DISABLED
         )
         self.stop_btn.pack(pady=(0, 4))
-        self.fresh_btn = ttk.Button(run_btns, text="Fresh", width=12, command=self._on_fresh)
-        self.fresh_btn.pack()
+        self.fresh_btn = ttk.Button(run_btns, text="Fresh", width=14, command=self._on_fresh)
+        self.fresh_btn.pack(pady=(0, 4))
+        self.manual_capture_btn = ttk.Button(
+            run_btns, text="Manual Capture", width=14, command=self._on_manual_capture
+        )
+        self.manual_capture_btn.pack(pady=(0, 4))
+        self.manual_mode_var = tk.BooleanVar(value=False)
+        self.manual_mode_chk = ttk.Checkbutton(
+            run_btns, text="Manual Mode", variable=self.manual_mode_var
+        )
+        self.manual_mode_chk.pack(anchor="w")
 
         # --- Row 2: Tabbed Live Run / Project Memory / Saved Routines / Settings ---
         self.notebook = ttk.Notebook(main)
@@ -3376,6 +3421,8 @@ class NoKeyAgentGUI:
         self.mode_cb.configure(state=combo_state)
         self.skill_cb.configure(state=combo_state)
         self.use_memory_chk.configure(state=run_state)
+        if hasattr(self, "manual_mode_chk"):
+            self.manual_mode_chk.configure(state=run_state)
         self.run_routine_btn.configure(state=run_state)
         self.delete_routine_btn.configure(state=run_state)
         if hasattr(self, "settings_model_cb"):
@@ -3426,6 +3473,7 @@ class NoKeyAgentGUI:
         skill = self._selected_skill()
         skill_name = skill.name if skill is not None else None
         use_mem = bool(self.use_memory_var.get())
+        manual_mode = bool(self.manual_mode_var.get())
         try:
             machine = self.controller.start_run(
                 task_text,
@@ -3435,6 +3483,7 @@ class NoKeyAgentGUI:
                 skill_name=skill_name,
                 model_id=self.active_model_id,
                 use_memory=use_mem,
+                manual_mode=manual_mode,
             )
         except Exception as exc:
             self.messagebox.showerror("Cannot Start Run", str(exc))
@@ -3443,8 +3492,12 @@ class NoKeyAgentGUI:
         self.active_mode_var.set(effective_mode_label(wf, preset, skill))
         self.state_var.set(State.ENTER.value)
         self.turn_var.set(str(machine.session.get("turn", 0)))
-        self.status_msg_var.set("Running... auto-triggering chat window (Ctrl+Alt+S to manually trigger/resume).")
-        self._set_plan_text("Auto-triggering run in calibrated chat window (Ctrl+Alt+S for manual trigger/resume, Ctrl+Alt+M for manual clipboard rescue)...")
+        if manual_mode:
+            self.status_msg_var.set("Running in Manual Mode (will pause for Ctrl+Alt+M / Manual Capture after each copy).")
+            self._set_plan_text("Manual Mode enabled: after each copy, press Ctrl+Alt+M or click Manual Capture to continue...")
+        else:
+            self.status_msg_var.set("Running... auto-triggering chat window (Ctrl+Alt+S to manually trigger/resume).")
+            self._set_plan_text("Auto-triggering run in calibrated chat window (Ctrl+Alt+S for manual trigger/resume, Ctrl+Alt+M for manual clipboard rescue)...")
         self._set_running_ui(True)
         self._append_log("INFO", f"Saved task to {self.controller.paths['task_path']} and started run.")
 
@@ -3464,6 +3517,26 @@ class NoKeyAgentGUI:
         msg = "Cleared state/session.json for a fresh chat." if removed else "No session.json found (already fresh)."
         self.status_msg_var.set(msg)
         self._append_log("INFO", msg)
+
+    def _on_manual_capture(self) -> None:
+        try:
+            clip_text = self.root.clipboard_get()
+        except self.tk.TclError:
+            clip_text = ""
+        res = self.controller.send_manual_capture_event(clip_text)
+        if not res.get("ok"):
+            err = str(res.get("error") or "Clipboard is empty.")
+            self.status_msg_var.set(err)
+            self._append_log("WARN", err)
+            self.messagebox.showwarning("Manual Capture", err)
+            return
+        msg = f"Manual capture sent ({res['chars']} chars)."
+        if res.get("warn_no_brace"):
+            msg += " Warning: no '{' found in copied text."
+            self._append_log("WARN", msg)
+        else:
+            self._append_log("INFO", msg)
+        self.status_msg_var.set(msg)
 
     def _on_modal_decision(self, decision: str, note: str, request_id: int) -> None:
         self._active_modal = None

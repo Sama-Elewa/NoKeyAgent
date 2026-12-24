@@ -222,6 +222,7 @@ class AgentStateMachine:
         standalone_task_notice: str | None = None,
         fail_on_blocked: bool = False,
         model_override: str | None = None,
+        manual_mode: bool = False,
     ) -> None:
         self.settings = settings
         self._on_status_change = on_status_change
@@ -238,6 +239,7 @@ class AgentStateMachine:
             else ""
         )
         self.fail_on_blocked: bool = bool(fail_on_blocked)
+        self.manual_mode: bool = bool(manual_mode)
         self.last_run_summary: dict[str, Any] | None = None
         paths = settings["paths"]
         self.limits = settings["limits"]
@@ -732,6 +734,10 @@ class AgentStateMachine:
             if isinstance(st, dict) and st.get("source") == "ahk" and int(st.get("command_id", -1)) == cmd_id:
                 cmd = st.get("command")
                 if cmd == "capture_done":
+                    if self.manual_mode:
+                        self._record_capture_success("Response copied. Waiting for Ctrl+Alt+M (Manual Mode).")
+                        self.log("INFO", "Manual Mode: response copied -> waiting for Ctrl+Alt+M (or Manual Capture) to continue.")
+                        return False, "manual_mode_wait", State.BLOCKED_WAITING
                     self._record_capture_success("Last capture succeeded.")
                     return True, "", None
                 if cmd == "capture_failed":

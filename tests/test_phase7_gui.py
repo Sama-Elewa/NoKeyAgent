@@ -450,6 +450,21 @@ class TestGuiControllerHeadless(unittest.TestCase):
             self.assertEqual(payload["hwnd"], 5678)
             self.assertEqual(payload["process"], "gui")
 
+            # Manual capture button helper (Ctrl+Alt+M equivalent)
+            empty_res = ctrl.send_manual_capture_event("   \ufeff  ", event_path=ev_path)
+            self.assertFalse(empty_res["ok"])
+            no_brace_res = ctrl.send_manual_capture_event("plain text", event_path=ev_path)
+            self.assertTrue(no_brace_res["ok"])
+            self.assertTrue(no_brace_res["warn_no_brace"])
+            inc_path = ctrl.paths["ipc_dir"] / "incoming.json"
+            self.assertEqual(inc_path.read_text(encoding="utf-8"), "plain text")
+            ev_payload = json.loads(ev_path.read_text(encoding="utf-8"))
+            self.assertEqual(ev_payload["event"], "manual_capture")
+            json_res = ctrl.send_manual_capture_event("\ufeff{\"protocol_version\": 1}", event_path=ev_path)
+            self.assertTrue(json_res["ok"])
+            self.assertFalse(json_res["warn_no_brace"])
+            self.assertEqual(inc_path.read_text(encoding="utf-8"), "{\"protocol_version\": 1}")
+
     def test_cli_parser_supports_gui_and_rejects_conflicts(self) -> None:
         parser = cli_main.build_arg_parser()
         args = parser.parse_args(["--gui", "--mode", "guarded", "--workflow", "plan", "--skill", "folder_brief"])
