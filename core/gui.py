@@ -34,8 +34,24 @@ from core.routines import (
     resolve_routine_preset,
     save_routine,
 )
-from core.profiles import load_effective_ahk_config
-from core.sanitizer import atomic_write_text, safe_read_json, safe_read_text
+from core.profiles import (
+    ProfileError,
+    VALID_SEND_METHODS,
+    VALID_STOP_DETECT_MODES,
+    calibration_completeness,
+    delete_or_reset_model,
+    export_runtime_config,
+    extract_click_points,
+    format_copy_steps_summary,
+    list_models,
+    load_effective_ahk_config,
+    load_model,
+    normalize_copy_steps,
+    normalize_profile_name,
+    resolve_calibration_path,
+    save_user_model,
+)
+from core.sanitizer import atomic_write_json, atomic_write_text, safe_read_json, safe_read_text
 from core.skills import (
     DEFAULT_SKILLS_DIR,
     Skill,
@@ -50,6 +66,31 @@ from core.state_machine import (
     VALID_WORKFLOWS,
     normalize_workflow,
     validate_workspace_path,
+)
+from core.task_queue import (
+    QueueError,
+    QueueItem,
+    STANDALONE_TASK_NOTE,
+    STATUS_LABELS,
+    TaskQueue,
+    add_item,
+    clear_queue,
+    edit_item,
+    format_queue_progress,
+    load_queue,
+    mark_done,
+    mark_failed,
+    mark_paused,
+    mark_running,
+    mark_skipped,
+    move_down,
+    move_up,
+    next_pending,
+    queue_path as get_queue_path,
+    remaining_pending_count,
+    remove_item,
+    reset_item_for_retry,
+    save_queue,
 )
 
 APPROVAL_DECISIONS = ("approve_once", "allow_session", "deny", "abort")
@@ -232,6 +273,7 @@ class GuiController:
         repo_root: Path | None = None,
         *,
         skills_dir: Path | str | None = None,
+        model_id: str | None = None,
         machine_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.settings = settings
@@ -244,6 +286,12 @@ class GuiController:
             Path(skills_dir).resolve() if skills_dir is not None else DEFAULT_SKILLS_DIR
         )
         self.paths = resolve_runtime_paths(settings, self.repo_root)
+        raw_model = model_id if model_id is not None else settings.get("profile")
+        self.active_model_id: str | None = (
+            normalize_profile_name(raw_model)
+            if isinstance(raw_model, str) and raw_model.strip()
+            else None
+        )
         self.event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self._stop_reason = "Stopped by user."
@@ -252,6 +300,9 @@ class GuiController:
         self._pending_approval: _PendingApproval | None = None
         self._worker_lock = threading.Lock()
         self._worker_thread: threading.Thread | None = None
+        self._queue_lock = threading.Lock()
+        self._queue_active = False
+        self._pause_after_current = False
         self.machine: Any | None = None
         self._machine_factory = machine_factory or AgentStateMachine
 
@@ -317,11 +368,14 @@ class GuiController:
                     "source": str(status.get("source", "") or ""),
                 }
 
+        cal_path = self.get_calibration_path()
         try:
             ahk_cfg, warnings = load_effective_ahk_config(
                 self.settings,
                 self.repo_root,
-                calibration_path=self.paths["calibration_path"],
+                state_dir=self.paths["state_dir"],
+                model_id=self.active_model_id,
+                calibration_path=cal_path,
             )
         except Exception as exc:
             return {
@@ -339,18 +393,25 @@ class GuiController:
                 "turn": "0",
                 "source": "local",
             }
-        if not self.paths["calibration_path"].exists():
+        if not cal_path.exists():
+            detail_msg = (
+                "state/ahk_calibration.json not found. Run Ctrl+Alt+C in bridge.ahk."
+                if self.active_model_id in (None, "gemini", "gemini_firefox")
+                else f"{cal_path} not found. Run Ctrl+Alt+C in bridge.ahk."
+            )
             return {
                 "health": "uncalibrated",
-                "detail": "state/ahk_calibration.json not found. Run Ctrl+Alt+C in bridge.ahk.",
+                "detail": detail_msg,
                 "state": "",
                 "turn": "0",
                 "source": "local",
             }
-        if int(ahk_cfg.get("chat_input_x", 0)) == 0 and int(ahk_cfg.get("chat_input_y", 0)) == 0:
+        comp = calibration_completeness(ahk_cfg, ahk_cfg)
+        if not comp["complete"]:
+            missing = ", ".join(comp["missing_labels"])
             return {
                 "health": "uncalibrated",
-                "detail": "Chat input coordinates are (0, 0). Run Ctrl+Alt+C in bridge.ahk.",
+                "detail": f"Incomplete calibration (missing: {missing}). Run Ctrl+Alt+C in bridge.ahk.",
                 "state": "",
                 "turn": "0",
                 "source": "local",
@@ -363,9 +424,17 @@ class GuiController:
             "source": "local",
         }
 
-    def read_calibration_info(self) -> dict[str, Any]:
-        """Read ahk_calibration.json merged with effective profile settings for display."""
-        cal_path = self.paths["calibration_path"]
+    def get_calibration_path(self, model_id: str | None = None, *, for_write: bool = False) -> Path:
+        eff_model = model_id if model_id is not None else self.active_model_id
+        return resolve_calibration_path(self.paths["state_dir"], eff_model, for_write=for_write)
+
+    def list_available_models(self) -> list[dict[str, Any]]:
+        return list_models(repo_root=self.repo_root, state_dir=self.paths["state_dir"])
+
+    def read_calibration_info(self, model_id: str | None = None) -> dict[str, Any]:
+        """Read per-model (or legacy) calibration merged with effective profile settings for display."""
+        eff_model = model_id if model_id is not None else self.active_model_id
+        cal_path = self.get_calibration_path(eff_model)
         cal_exists = cal_path.exists()
         raw_cal: dict[str, Any] = {}
         warnings: list[str] = []
@@ -382,6 +451,8 @@ class GuiController:
             ahk_cfg, prof_warnings = load_effective_ahk_config(
                 self.settings,
                 self.repo_root,
+                state_dir=self.paths["state_dir"],
+                model_id=eff_model,
                 calibration_path=cal_path,
             )
             warnings.extend(prof_warnings)
@@ -397,10 +468,11 @@ class GuiController:
         copy_y = int(raw_cal.get("copy_btn_y", 0) or 0)
         hwnd = int(raw_cal.get("chat_hwnd", 0) or 0)
         copy_mode = str(ahk_cfg.get("copy_mode", "keyboard") or "keyboard").strip().lower()
-        is_calibrated = cal_exists and not (chat_in_x == 0 and chat_in_y == 0) and not warnings
-        if copy_mode == "click" and copy_x == 0 and copy_y == 0:
-            is_calibrated = False
+        copy_steps = ahk_cfg.get("copy_steps") if isinstance(ahk_cfg.get("copy_steps"), list) else []
+        comp = calibration_completeness(ahk_cfg, raw_cal)
+        is_calibrated = cal_exists and bool(comp["complete"]) and not warnings
         return {
+            "model_id": eff_model or "",
             "path": str(cal_path),
             "exists": cal_exists,
             "calibrated": is_calibrated,
@@ -411,18 +483,183 @@ class GuiController:
             "stop_btn_idle_color": str(raw_cal.get("stop_btn_idle_color", "") or ""),
             "copy_btn": (copy_x, copy_y),
             "copy_mode": copy_mode,
+            "copy_steps": copy_steps,
+            "copy_steps_summary": format_copy_steps_summary(copy_steps),
+            "step_coords": raw_cal.get("step_coords", {}) if isinstance(raw_cal.get("step_coords"), dict) else {},
+            "click_points": extract_click_points(copy_steps),
+            "completeness": comp,
             "warnings": warnings,
         }
 
-    def clear_calibration(self) -> bool:
-        """Delete state/ahk_calibration.json so the user can recalibrate cleanly."""
+    def clear_calibration(self, model_id: str | None = None) -> bool:
+        """Delete the active model's calibration file so the user can recalibrate cleanly."""
         if self.running:
             raise RuntimeError("Cannot reset calibration while a run is active.")
-        cal_path = self.paths["calibration_path"]
+        cal_path = self.get_calibration_path(model_id)
         if not cal_path.exists():
             return False
         cal_path.unlink()
         return True
+
+    # ---------- Model template, runtime export & test_copy helpers ----------
+
+    def load_model_template(self, model_id: str | None = None) -> dict[str, Any]:
+        eff_model = model_id if model_id is not None else self.active_model_id
+        if not eff_model:
+            raise ProfileError("No active model selected.")
+        return load_model(
+            eff_model,
+            repo_root=self.repo_root,
+            state_dir=self.paths["state_dir"],
+        )
+
+    def export_runtime_config_for(self, model_id: str | None = None) -> Path:
+        eff_model = model_id if model_id is not None else self.active_model_id
+        return export_runtime_config(
+            self.settings,
+            self.repo_root,
+            state_dir=self.paths["state_dir"],
+            model_id=eff_model,
+        )
+
+    def send_bridge_command(
+        self,
+        command: str,
+        message: str = "",
+        *,
+        state: str | None = None,
+        turn: int = 0,
+    ) -> int:
+        """Write a Python-sourced command to ipc/status.json for ahk/bridge.ahk."""
+        status_path = self.paths["status_path"]
+        last_id = 0
+        try:
+            existing = safe_read_json(status_path, default=None)
+            if isinstance(existing, dict):
+                last_id = int(existing.get("command_id", 0))
+        except Exception:
+            last_id = 0
+        next_id = last_id + 1
+        payload = {
+            "state": str(state if state is not None else "idle"),
+            "turn": int(turn),
+            "command": str(command),
+            "command_id": next_id,
+            "message": str(message),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "source": "python",
+        }
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(status_path, payload)
+        return next_id
+
+    def reload_bridge_config(self, model_id: str | None = None) -> tuple[Path, int]:
+        """Export state/ahk_runtime.json and ask ahk/bridge.ahk to reload it."""
+        out_path = self.export_runtime_config_for(model_id=model_id)
+        cmd_id = self.send_bridge_command(
+            "reload_config",
+            message=f"Reload config for model '{model_id or self.active_model_id or 'default'}'.",
+        )
+        return out_path, cmd_id
+
+    def set_active_model(
+        self,
+        model_id: str,
+        *,
+        export_runtime: bool = True,
+        notify_bridge: bool = False,
+    ) -> str:
+        clean_id = normalize_profile_name(model_id)
+        load_model(
+            clean_id,
+            repo_root=self.repo_root,
+            state_dir=self.paths["state_dir"],
+        )
+        self.active_model_id = clean_id
+        if export_runtime:
+            self.export_runtime_config_for(clean_id)
+        if notify_bridge:
+            self.send_bridge_command(
+                "reload_config",
+                message=f"Switched active model to '{clean_id}'.",
+            )
+        return clean_id
+
+    def save_model_template(
+        self,
+        model_id: str,
+        data: dict[str, Any],
+        *,
+        export_runtime: bool = True,
+        notify_bridge: bool = False,
+    ) -> Path:
+        if self.running:
+            raise RuntimeError("Cannot edit model templates while a run is active.")
+        clean_id = normalize_profile_name(model_id)
+        saved_path = save_user_model(
+            clean_id,
+            data,
+            state_dir=self.paths["state_dir"],
+            profiles_dir=self.repo_root / "ahk" / "profiles",
+        )
+        if export_runtime:
+            self.export_runtime_config_for(self.active_model_id or clean_id)
+        if notify_bridge:
+            self.send_bridge_command(
+                "reload_config",
+                message=f"Saved override for model '{clean_id}'.",
+            )
+        return saved_path
+
+    def reset_or_delete_model(
+        self,
+        model_id: str,
+        *,
+        export_runtime: bool = True,
+        notify_bridge: bool = False,
+    ) -> dict[str, Any]:
+        if self.running:
+            raise RuntimeError("Cannot reset model templates while a run is active.")
+        clean_id = normalize_profile_name(model_id)
+        result = delete_or_reset_model(
+            clean_id,
+            state_dir=self.paths["state_dir"],
+            profiles_dir=self.repo_root / "ahk" / "profiles",
+        )
+        if export_runtime:
+            self.export_runtime_config_for(self.active_model_id or clean_id)
+        if notify_bridge:
+            self.send_bridge_command(
+                "reload_config",
+                message=f"Reset model '{clean_id}'.",
+            )
+        return result
+
+    def request_test_copy(self, model_id: str | None = None) -> int:
+        """Ask ahk/bridge.ahk to execute the current copy_steps and report the clipboard preview."""
+        if self.running:
+            raise RuntimeError("Stop the active run before running Test Copy.")
+        self.export_runtime_config_for(model_id=model_id)
+        return self.send_bridge_command(
+            "test_copy",
+            message="Testing copy steps from Settings tab...",
+        )
+
+    def read_test_copy_result(self, command_id: int | None = None) -> dict[str, Any] | None:
+        """Read test_copy_result from ipc/status.json if present (and optionally matching command_id)."""
+        status_path = self.paths["status_path"]
+        try:
+            status = safe_read_json(status_path, default=None)
+        except Exception:
+            return None
+        if not isinstance(status, dict):
+            return None
+        if status.get("command") != "test_copy_result":
+            return None
+        if command_id is not None and int(status.get("command_id", -1)) != int(command_id):
+            return None
+        res = status.get("test_copy_result")
+        return dict(res) if isinstance(res, dict) else None
 
     # ---------- Orchestrator callbacks (called from worker thread) ----------
 
@@ -541,6 +778,7 @@ class GuiController:
         workflow: str = "do",
         mode: str = "guarded",
         skill_name: str | None = None,
+        model_id: str | None = None,
         fresh: bool = False,
         use_memory: bool | None = None,
         auto_trigger: bool = True,
@@ -573,6 +811,7 @@ class GuiController:
         self.stop_event.clear()
         self._stop_reason = "Stopped by user."
 
+        eff_model = model_id if model_id is not None else self.active_model_id
         machine = self._machine_factory(
             self.settings,
             workspace_override=ws_override,
@@ -580,6 +819,7 @@ class GuiController:
             workflow_override=norm_wf,
             skill=selected_skill,
             skills_dir=self.skills_dir,
+            model_override=eff_model,
             on_status_change=self.on_status_change,
             on_approval_request=self.on_approval_request,
             on_log=self.on_log,
@@ -741,6 +981,7 @@ class GuiController:
         workflow_override: str | None = None,
         mode_override: str | None = None,
         skill_override: str | None = None,
+        model_override: str | None = None,
         use_memory: bool | None = None,
         fresh: bool = False,
     ) -> tuple[Any, Routine, str]:
@@ -761,6 +1002,11 @@ class GuiController:
             mode_override=mode_override,
         )
         eff_skill = skill_override if skill_override is not None else routine.skill
+        eff_model = (
+            model_override
+            if model_override is not None and str(model_override).strip()
+            else (routine.model or self.active_model_id)
+        )
         eff_mem = (
             use_memory
             if use_memory is not None
@@ -772,10 +1018,713 @@ class GuiController:
             workflow=eff_wf,
             mode=eff_mode,
             skill_name=eff_skill,
+            model_id=eff_model,
             fresh=fresh,
             use_memory=eff_mem,
         )
         return machine, routine, mode_note
+
+    # ---------- Sequential task queue helpers ----------
+
+    @property
+    def queue_running(self) -> bool:
+        return self._queue_active and self.running
+
+    def get_task_queue_path(self) -> Path:
+        return get_queue_path(self.paths["state_dir"])
+
+    def _should_quit_ahk(self) -> bool:
+        cal_path = self.get_calibration_path()
+        try:
+            ahk_cfg, _ = load_effective_ahk_config(
+                self.settings,
+                self.repo_root,
+                state_dir=self.paths["state_dir"],
+                model_id=self.active_model_id,
+                calibration_path=cal_path,
+            )
+            return bool(ahk_cfg.get("quit_ahk_on_finish", True))
+        except Exception:
+            raw_ahk = self.settings.get("ahk", {})
+            return bool((raw_ahk if isinstance(raw_ahk, dict) else {}).get("quit_ahk_on_finish", True))
+
+    def _delete_session_file_silent(self) -> None:
+        session_path = self.paths["session_path"]
+        try:
+            session_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _write_terminal_status(
+        self,
+        *,
+        command: str,
+        message: str,
+        turn: int = 0,
+    ) -> int:
+        status_path = self.paths["ipc_dir"] / "status.json"
+        last_id = 0
+        try:
+            existing = safe_read_json(status_path, default=None)
+            if isinstance(existing, dict):
+                last_id = int(existing.get("command_id", 0))
+        except Exception:
+            last_id = 0
+        next_id = last_id + 1
+        payload = {
+            "state": State.EXIT.value,
+            "turn": int(turn),
+            "command": command,
+            "command_id": next_id,
+            "message": message,
+            "health": "ready",
+            "health_detail": message,
+            "consecutive_failures": 0,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "source": "python",
+        }
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(status_path, payload)
+        return next_id
+
+    def _emit_queue_update(
+        self,
+        q: TaskQueue,
+        *,
+        current_index: int | None = None,
+        paused_reason: str = "",
+    ) -> None:
+        self.event_queue.put(
+            {
+                "type": "queue_update",
+                "queue": q.to_dict(),
+                "progress": format_queue_progress(q, current_index=current_index),
+                "paused_reason": paused_reason,
+                "queue_active": self._queue_active,
+            }
+        )
+
+    def load_task_queue(self, *, recover_running: bool = False) -> tuple[TaskQueue, str]:
+        with self._queue_lock:
+            try:
+                q = load_queue(self.paths["state_dir"])
+            except QueueError as exc:
+                return TaskQueue(), f"Failed to load task queue: {exc}"
+            except OSError as exc:
+                return TaskQueue(), f"Failed to read task queue file: {exc}"
+            if recover_running and not self.running:
+                recovered = False
+                for item in q.items:
+                    if item.status == "running":
+                        mark_paused(
+                            q,
+                            item.id,
+                            error="Interrupted before completion.",
+                        )
+                        recovered = True
+                if recovered:
+                    q.pause_after_current = False
+                    save_queue(self.paths["state_dir"], q)
+            self._pause_after_current = bool(q.pause_after_current)
+            return q, ""
+
+    def save_task_queue(self, q: TaskQueue) -> Path:
+        with self._queue_lock:
+            self._pause_after_current = bool(q.pause_after_current)
+            return save_queue(self.paths["state_dir"], q)
+
+    def add_queue_task(self, text: str) -> tuple[TaskQueue, QueueItem]:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            item = add_item(q, text)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q, item
+
+    def edit_queue_task(self, index_or_id: int | str, new_text: str) -> TaskQueue:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            if self.running:
+                for idx, it in enumerate(q.items):
+                    if it.status == "running" and (it.id == index_or_id or idx == index_or_id):
+                        raise QueueError("Cannot edit a currently running task.")
+            edit_item(q, index_or_id, new_text)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q
+
+    def remove_queue_task(self, index_or_id: int | str) -> TaskQueue:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            if self.running:
+                for idx, it in enumerate(q.items):
+                    if it.status == "running" and (it.id == index_or_id or idx == index_or_id):
+                        raise QueueError("Cannot remove a currently running task.")
+            remove_item(q, index_or_id)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q
+
+    def move_queue_task_up(self, index_or_id: int | str) -> TaskQueue:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            if self.running:
+                for idx, it in enumerate(q.items):
+                    if it.status == "running" and (it.id == index_or_id or idx == index_or_id):
+                        raise QueueError("Cannot reorder a currently running task.")
+            move_up(q, index_or_id)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q
+
+    def move_queue_task_down(self, index_or_id: int | str) -> TaskQueue:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            if self.running:
+                for idx, it in enumerate(q.items):
+                    if it.status == "running" and (it.id == index_or_id or idx == index_or_id):
+                        raise QueueError("Cannot reorder a currently running task.")
+            move_down(q, index_or_id)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q
+
+    def clear_task_queue(self, *, completed_only: bool = False) -> tuple[TaskQueue, int]:
+        with self._queue_lock:
+            if self.running and not completed_only:
+                raise QueueError("Stop the active run before clearing all tasks.")
+            q = load_queue(self.paths["state_dir"])
+            removed = clear_queue(q, completed_only=completed_only)
+            if not q.items:
+                self._pause_after_current = False
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q, removed
+
+    def set_queue_auto_advance(self, enabled: bool) -> TaskQueue:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            q.auto_advance = bool(enabled)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q
+
+    def set_queue_pause_after_current(self, enabled: bool) -> TaskQueue:
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            q.pause_after_current = bool(enabled)
+            self._pause_after_current = bool(enabled)
+            save_queue(self.paths["state_dir"], q)
+        self._emit_queue_update(q)
+        return q
+
+    def _resolve_queue_shared_settings(
+        self,
+        q: TaskQueue,
+        *,
+        workspace_path: str | Path | None = None,
+        workflow: str | None = None,
+        mode: str | None = None,
+        skill_name: str | None = None,
+        model_id: str | None = None,
+        use_memory: bool | None = None,
+    ) -> tuple[dict[str, Any], Path | None, str, str, Skill | None, str | None, bool | None]:
+        existing = dict(q.shared_settings)
+
+        raw_ws: str | Path | None
+        if workspace_path is not None:
+            raw_ws = str(workspace_path).strip() or None
+        else:
+            raw_ws = existing.get("workspace")
+
+        ws_override: Path | None = None
+        if raw_ws is not None and str(raw_ws).strip():
+            ws_override = validate_workspace_path(raw_ws, self.repo_root, must_exist=True)
+
+        raw_wf = (
+            workflow
+            if workflow is not None
+            else (existing.get("workflow") or self.settings.get("workflow", "do"))
+        )
+        eff_wf = normalize_workflow(str(raw_wf))
+
+        raw_mode = (
+            mode
+            if mode is not None
+            else (
+                existing.get("mode")
+                or (self.settings.get("permissions", {}) or {}).get("preset", "guarded")
+            )
+        )
+        eff_mode = str(raw_mode).strip().lower()
+        if eff_mode not in VALID_PRESETS:
+            raise ValueError(
+                f"Invalid permission preset {raw_mode!r}. Expected one of: {', '.join(VALID_PRESETS)}."
+            )
+
+        if skill_name is not None:
+            raw_skill = str(skill_name).strip() or None
+        else:
+            raw_skill = existing.get("skill")
+        selected_skill: Skill | None = None
+        if raw_skill:
+            selected_skill = load_skill(str(raw_skill), skills_dir=self.skills_dir)
+
+        if use_memory is not None:
+            eff_use_mem: bool | None = bool(use_memory)
+        elif "use_memory" in existing:
+            eff_use_mem = existing["use_memory"]
+        else:
+            eff_use_mem = None
+
+        raw_model = (
+            model_id
+            if model_id is not None
+            else (existing.get("model") or self.active_model_id)
+        )
+        eff_model: str | None = (
+            normalize_profile_name(str(raw_model))
+            if isinstance(raw_model, str) and raw_model.strip()
+            else None
+        )
+
+        shared = {
+            "workspace": str(ws_override) if ws_override is not None else None,
+            "workflow": eff_wf,
+            "mode": eff_mode,
+            "skill": selected_skill.name if selected_skill is not None else None,
+            "model": eff_model,
+            "use_memory": eff_use_mem,
+        }
+        return shared, ws_override, eff_wf, eff_mode, selected_skill, eff_model, eff_use_mem
+
+    def start_queue(
+        self,
+        *,
+        workspace_path: str | Path | None = None,
+        workflow: str | None = None,
+        mode: str | None = None,
+        skill_name: str | None = None,
+        model_id: str | None = None,
+        use_memory: bool | None = None,
+        auto_advance: bool | None = None,
+        auto_trigger: bool = True,
+    ) -> TaskQueue:
+        """Run pending queued tasks sequentially with a fresh session per task."""
+        if self.running:
+            raise RuntimeError("An agent run is already in progress.")
+
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            if not q.items:
+                raise QueueError("Task queue is empty.")
+            if auto_advance is not None:
+                q.auto_advance = bool(auto_advance)
+            shared, ws_override, eff_wf, eff_mode, selected_skill, eff_model, eff_use_mem = (
+                self._resolve_queue_shared_settings(
+                    q,
+                    workspace_path=workspace_path,
+                    workflow=workflow,
+                    mode=mode,
+                    skill_name=skill_name,
+                    model_id=model_id,
+                    use_memory=use_memory,
+                )
+            )
+            if next_pending(q) is None:
+                raise QueueError("No pending tasks in queue.")
+            q.shared_settings = shared
+            self._pause_after_current = bool(q.pause_after_current)
+            save_queue(self.paths["state_dir"], q)
+
+        self.stop_event.clear()
+        self._stop_reason = "Stopped by user."
+        self._queue_active = True
+
+        def _queue_worker() -> None:
+            error_msg = ""
+            paused_reason = ""
+            queue_done = False
+            tasks_executed = 0
+            try:
+                while True:
+                    with self._queue_lock:
+                        cur_q = load_queue(self.paths["state_dir"])
+                        nxt = next_pending(cur_q)
+                        if nxt is None:
+                            has_unresolved = any(
+                                it.status in ("failed", "paused") for it in cur_q.items
+                            )
+                            cur_q.pause_after_current = False
+                            self._pause_after_current = False
+                            if not has_unresolved:
+                                cur_q.active_index = None
+                                save_queue(self.paths["state_dir"], cur_q)
+                                queue_done = True
+                                done_cnt = sum(1 for it in cur_q.items if it.status == "done")
+                                skip_cnt = sum(1 for it in cur_q.items if it.status == "skipped")
+                                self._emit_queue_update(cur_q, paused_reason="")
+                                self.event_queue.put(
+                                    {
+                                        "type": "queue_complete",
+                                        "total": len(cur_q.items),
+                                        "done": done_cnt,
+                                        "skipped": skip_cnt,
+                                    }
+                                )
+                                cmd = "quit_ahk" if self._should_quit_ahk() else "notify"
+                                self._write_terminal_status(
+                                    command=cmd,
+                                    message=(
+                                        f"EXIT: Queue complete ({done_cnt} done, {skip_cnt} skipped)."
+                                    ),
+                                )
+                            else:
+                                save_queue(self.paths["state_dir"], cur_q)
+                                self._emit_queue_update(cur_q, paused_reason="unresolved")
+                            break
+
+                        idx, item = nxt
+                        item_id = item.id
+                        item_text = item.text
+                        auto_adv = bool(cur_q.auto_advance)
+                        notice = (
+                            STANDALONE_TASK_NOTE
+                            if auto_adv and (idx > 0 or tasks_executed > 0)
+                            else None
+                        )
+                        mark_running(cur_q, item_id)
+                        save_queue(self.paths["state_dir"], cur_q)
+                        progress_lbl = format_queue_progress(cur_q, current_index=idx)
+
+                    self.write_task(item_text)
+                    self._delete_session_file_silent()
+                    self._emit_queue_update(cur_q, current_index=idx)
+                    self.event_queue.put(
+                        {
+                            "type": "log",
+                            "level": "INFO",
+                            "message": f"Queue starting {progress_lbl}: {item_text[:100]}",
+                        }
+                    )
+
+                    machine = self._machine_factory(
+                        self.settings,
+                        workspace_override=ws_override,
+                        mode_override=eff_mode,
+                        workflow_override=eff_wf,
+                        skill=selected_skill,
+                        skills_dir=self.skills_dir,
+                        model_override=eff_model,
+                        on_status_change=self.on_status_change,
+                        on_approval_request=self.on_approval_request,
+                        on_log=self.on_log,
+                        on_finish=self.on_finish,
+                        stop_event=self.stop_event,
+                        use_memory_override=eff_use_mem,
+                        quit_ahk_on_exit=False,
+                        standalone_task_notice=notice,
+                        fail_on_blocked=True,
+                    )
+                    self.machine = machine
+
+                    if auto_trigger:
+                        ev_path = getattr(machine, "ahk_event_path", None)
+                        if self.send_trigger_event(event_path=ev_path):
+                            self.event_queue.put(
+                                {
+                                    "type": "log",
+                                    "level": "INFO",
+                                    "message": f"Auto-sent trigger event for {progress_lbl}.",
+                                }
+                            )
+
+                    crashed_err = ""
+                    try:
+                        machine.run()
+                    except Exception as exc:
+                        crashed_err = str(exc)
+                        self.event_queue.put(
+                            {
+                                "type": "log",
+                                "level": "ERROR",
+                                "message": f"Queue task {progress_lbl} crashed: {exc}",
+                            }
+                        )
+                    finally:
+                        self.machine = None
+
+                    tasks_executed += 1
+                    summary_dict = getattr(machine, "last_run_summary", None) or {}
+                    run_id = summary_dict.get("run_id") or getattr(
+                        getattr(machine, "run_history", None), "run_id", None
+                    )
+                    run_status = str(
+                        summary_dict.get("status")
+                        or getattr(machine, "_run_status", "completed")
+                    ).strip().lower()
+                    finish_summary = str(
+                        getattr(machine, "_finish_summary", "")
+                        or summary_dict.get("finish_summary", "")
+                    ).strip()
+                    self._delete_session_file_silent()
+
+                    with self._queue_lock:
+                        after_q = load_queue(self.paths["state_dir"])
+                        if crashed_err:
+                            mark_failed(after_q, item_id, error=crashed_err, run_id=run_id)
+                            after_q.pause_after_current = False
+                            self._pause_after_current = False
+                            save_queue(self.paths["state_dir"], after_q)
+                            paused_reason = "failed"
+                            self._emit_queue_update(
+                                after_q, current_index=idx, paused_reason=paused_reason
+                            )
+                            self.event_queue.put(
+                                {
+                                    "type": "queue_paused",
+                                    "reason": paused_reason,
+                                    "item_id": item_id,
+                                    "index": idx,
+                                    "error": crashed_err,
+                                }
+                            )
+                            break
+
+                        if self.stop_event.is_set() or run_status in ("aborted", "quit_hotkey"):
+                            stop_msg = finish_summary or self._stop_reason or "Stopped by user."
+                            mark_paused(after_q, item_id, error=stop_msg, run_id=run_id)
+                            after_q.pause_after_current = False
+                            self._pause_after_current = False
+                            save_queue(self.paths["state_dir"], after_q)
+                            paused_reason = "stopped"
+                            self._emit_queue_update(
+                                after_q, current_index=idx, paused_reason=paused_reason
+                            )
+                            self.event_queue.put(
+                                {
+                                    "type": "queue_paused",
+                                    "reason": paused_reason,
+                                    "item_id": item_id,
+                                    "index": idx,
+                                    "error": stop_msg,
+                                }
+                            )
+                            cmd = "quit_ahk" if self._should_quit_ahk() else "notify"
+                            self._write_terminal_status(
+                                command=cmd,
+                                message=f"EXIT: {stop_msg}",
+                            )
+                            break
+
+                        if run_status == "failed":
+                            fail_msg = finish_summary or "Task failed."
+                            mark_failed(after_q, item_id, error=fail_msg, run_id=run_id)
+                            after_q.pause_after_current = False
+                            self._pause_after_current = False
+                            save_queue(self.paths["state_dir"], after_q)
+                            paused_reason = "failed"
+                            self._emit_queue_update(
+                                after_q, current_index=idx, paused_reason=paused_reason
+                            )
+                            self.event_queue.put(
+                                {
+                                    "type": "queue_paused",
+                                    "reason": paused_reason,
+                                    "item_id": item_id,
+                                    "index": idx,
+                                    "error": fail_msg,
+                                }
+                            )
+                            break
+
+                        mark_done(
+                            after_q,
+                            item_id,
+                            run_id=run_id,
+                            summary=finish_summary or "Completed.",
+                        )
+                        pending_left = remaining_pending_count(after_q)
+                        should_pause_after = bool(
+                            self._pause_after_current or after_q.pause_after_current
+                        )
+                        auto_adv_now = bool(after_q.auto_advance)
+                        if pending_left == 0:
+                            has_unresolved = any(
+                                it.status in ("failed", "paused") for it in after_q.items
+                            )
+                            after_q.pause_after_current = False
+                            self._pause_after_current = False
+                            if not has_unresolved:
+                                after_q.active_index = None
+                                save_queue(self.paths["state_dir"], after_q)
+                                queue_done = True
+                                done_cnt = sum(1 for it in after_q.items if it.status == "done")
+                                skip_cnt = sum(1 for it in after_q.items if it.status == "skipped")
+                                self._emit_queue_update(after_q, paused_reason="")
+                                self.event_queue.put(
+                                    {
+                                        "type": "queue_complete",
+                                        "total": len(after_q.items),
+                                        "done": done_cnt,
+                                        "skipped": skip_cnt,
+                                    }
+                                )
+                                cmd = "quit_ahk" if self._should_quit_ahk() else "notify"
+                                self._write_terminal_status(
+                                    command=cmd,
+                                    message=(
+                                        f"EXIT: Queue complete ({done_cnt} done, {skip_cnt} skipped)."
+                                    ),
+                                )
+                            else:
+                                save_queue(self.paths["state_dir"], after_q)
+                                paused_reason = "unresolved"
+                                self._emit_queue_update(
+                                    after_q, current_index=idx, paused_reason=paused_reason
+                                )
+                            break
+
+                        if should_pause_after or not auto_adv_now:
+                            paused_reason = (
+                                "pause_after_current" if should_pause_after else "manual_advance"
+                            )
+                            after_q.pause_after_current = False
+                            self._pause_after_current = False
+                            save_queue(self.paths["state_dir"], after_q)
+                            self._emit_queue_update(
+                                after_q, current_index=idx, paused_reason=paused_reason
+                            )
+                            self.event_queue.put(
+                                {
+                                    "type": "queue_paused",
+                                    "reason": paused_reason,
+                                    "item_id": item_id,
+                                    "index": idx,
+                                    "error": "",
+                                }
+                            )
+                            break
+
+                        save_queue(self.paths["state_dir"], after_q)
+                        self._emit_queue_update(after_q, current_index=idx, paused_reason="")
+            except Exception as exc:
+                error_msg = str(exc)
+                self.event_queue.put(
+                    {"type": "log", "level": "ERROR", "message": f"Queue worker crashed: {exc}"}
+                )
+            finally:
+                self._queue_active = False
+                self.machine = None
+                self.event_queue.put(
+                    {
+                        "type": "worker_exit",
+                        "error": error_msg,
+                        "queue_mode": True,
+                        "paused_reason": paused_reason,
+                        "queue_complete": queue_done,
+                    }
+                )
+
+        thread = threading.Thread(target=_queue_worker, name="NoKeyAgentQueueWorker", daemon=True)
+        with self._worker_lock:
+            self._worker_thread = thread
+        thread.start()
+        return q
+
+    def _find_recoverable_item_id(self, q: TaskQueue, item_id: str | None = None) -> str:
+        if item_id is not None and item_id.strip():
+            target = item_id.strip()
+            for it in q.items:
+                if it.id == target:
+                    if it.status not in ("failed", "paused"):
+                        raise QueueError(
+                            f"Task {target!r} has status {it.status!r}; only failed or paused tasks can be retried/skipped."
+                        )
+                    return it.id
+            raise QueueError(f"Queue item id {target!r} not found.")
+        for it in q.items:
+            if it.status in ("failed", "paused"):
+                return it.id
+        raise QueueError("No failed or paused task found in queue.")
+
+    def retry_failed_task(
+        self,
+        item_id: str | None = None,
+        *,
+        auto_trigger: bool = True,
+    ) -> TaskQueue:
+        if self.running:
+            raise RuntimeError("Stop the active run before retrying a queued task.")
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            target_id = self._find_recoverable_item_id(q, item_id)
+            reset_item_for_retry(q, target_id)
+            q.pause_after_current = False
+            self._pause_after_current = False
+            save_queue(self.paths["state_dir"], q)
+        self._delete_session_file_silent()
+        return self.start_queue(auto_trigger=auto_trigger)
+
+    def skip_failed_task(
+        self,
+        item_id: str | None = None,
+        *,
+        auto_trigger: bool = True,
+        resume_if_auto: bool = True,
+    ) -> TaskQueue:
+        if self.running:
+            raise RuntimeError("Stop the active run before skipping a queued task.")
+        with self._queue_lock:
+            q = load_queue(self.paths["state_dir"])
+            target_id = self._find_recoverable_item_id(q, item_id)
+            mark_skipped(q, target_id, reason="Skipped by user.")
+            q.pause_after_current = False
+            self._pause_after_current = False
+            pending_left = remaining_pending_count(q)
+            has_unresolved = any(it.status in ("failed", "paused") for it in q.items)
+            if pending_left == 0 and not has_unresolved:
+                q.active_index = None
+            save_queue(self.paths["state_dir"], q)
+        self._delete_session_file_silent()
+        self._emit_queue_update(q)
+        if pending_left == 0 and not has_unresolved:
+            done_cnt = sum(1 for it in q.items if it.status == "done")
+            skip_cnt = sum(1 for it in q.items if it.status == "skipped")
+            self.event_queue.put(
+                {
+                    "type": "queue_complete",
+                    "total": len(q.items),
+                    "done": done_cnt,
+                    "skipped": skip_cnt,
+                }
+            )
+            cmd = "quit_ahk" if self._should_quit_ahk() else "notify"
+            self._write_terminal_status(
+                command=cmd,
+                message=f"EXIT: Queue complete ({done_cnt} done, {skip_cnt} skipped).",
+            )
+            return q
+        if resume_if_auto and q.auto_advance and pending_left > 0:
+            return self.start_queue(auto_trigger=auto_trigger)
+        return q
+
+    def stop_queue(self, reason: str = "Queue stopped by user.") -> None:
+        cleaned = reason.strip() or "Queue stopped by user."
+        if self.running:
+            self.request_stop(cleaned)
+            return
+        with self._queue_lock:
+            try:
+                q = load_queue(self.paths["state_dir"])
+                q.pause_after_current = False
+                self._pause_after_current = False
+                save_queue(self.paths["state_dir"], q)
+            except QueueError:
+                q = TaskQueue()
+        cmd = "quit_ahk" if self._should_quit_ahk() else "notify"
+        self._write_terminal_status(command=cmd, message=f"EXIT: {cleaned}")
+        self._emit_queue_update(q, paused_reason="stopped")
 
 
 class _ApprovalModal:
@@ -923,6 +1872,7 @@ class NoKeyAgentGUI:
         initial_mode: str | None = None,
         initial_skill: str | None = None,
         initial_use_memory: bool | None = None,
+        initial_model: str | None = None,
     ) -> None:
         import tkinter as tk
         from tkinter import filedialog, messagebox, ttk
@@ -932,6 +1882,11 @@ class NoKeyAgentGUI:
         self.filedialog = filedialog
         self.messagebox = messagebox
         self.controller = controller
+        if initial_model is not None and str(initial_model).strip():
+            self.active_model_id: str | None = normalize_profile_name(initial_model)
+            self.controller.active_model_id = self.active_model_id
+        else:
+            self.active_model_id = self.controller.active_model_id
 
         self.root = tk.Tk()
         self.root.title("NoKeyAgent Control Window")
@@ -985,6 +1940,24 @@ class NoKeyAgentGUI:
         self.memory_stats_var = tk.StringVar(value="")
         self.routine_detail_var = tk.StringVar(value="Select a saved routine to view its details.")
         self._routines_by_name: dict[str, Routine] = {}
+        self.queue_progress_var = tk.StringVar(value="Queue: empty")
+        self.queue_auto_advance_var = tk.BooleanVar(value=True)
+        self.queue_pause_after_var = tk.BooleanVar(value=False)
+        self.queue_banner_var = tk.StringVar(value="")
+        self._queue_items_by_id: dict[str, QueueItem] = {}
+        self._queue_paused_reason: str = ""
+
+        self._models_by_id: dict[str, dict[str, Any]] = {}
+        self.settings_model_var = tk.StringVar(value=self.active_model_id or "")
+        self.settings_display_name_var = tk.StringVar(value="")
+        self.settings_title_hint_var = tk.StringVar(value="")
+        self.settings_stop_mode_var = tk.StringVar(value="match_idle")
+        self.settings_send_method_var = tk.StringVar(value="enter")
+        self.settings_focus_input_var = tk.BooleanVar(value=True)
+        self.settings_meta_var = tk.StringVar(value="")
+        self.settings_cal_status_var = tk.StringVar(value="")
+        self.settings_test_copy_var = tk.StringVar(value="Test Copy: not run yet.")
+        self._pending_test_copy_cmd_id: int | None = None
 
         self.status_msg_var = tk.StringVar(value="Ready. Enter a task and click Start.")
 
@@ -994,6 +1967,8 @@ class NoKeyAgentGUI:
         self._refresh_health_badge()
         self._refresh_memory_tab()
         routine_warn = self._refresh_routines_tab()
+        queue_warn = self._refresh_queue_panel(recover_running=True)
+        self._refresh_settings_tab()
 
         initial_task = self.controller.read_initial_task()
         if initial_task.strip():
@@ -1003,6 +1978,8 @@ class NoKeyAgentGUI:
             self._append_log("WARN", skill_warn)
         if routine_warn:
             self._append_log("WARN", routine_warn)
+        if queue_warn:
+            self._append_log("WARN", queue_warn)
 
         self._poll_job = self.root.after(100, self._poll_queue)
         self._health_job = self.root.after(2000, self._poll_health_idle)
@@ -1130,6 +2107,8 @@ class NoKeyAgentGUI:
         ttk.Label(meta, textvariable=self.turn_var, width=6).pack(side=tk.LEFT, padx=(4, 12))
         ttk.Label(meta, text="Mode:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         ttk.Label(meta, textvariable=self.active_mode_var).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Label(meta, text="Queue:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        ttk.Label(meta, textvariable=self.queue_progress_var).pack(side=tk.LEFT, padx=(4, 12))
 
         meta_ws = ttk.Frame(live)
         meta_ws.grid(row=1, column=0, sticky="ew", pady=(0, 6))
@@ -1145,6 +2124,110 @@ class NoKeyAgentGUI:
 
         paned = ttk.PanedWindow(live, orient=tk.VERTICAL)
         paned.grid(row=2, column=0, sticky="nsew")
+
+        queue_box = ttk.LabelFrame(
+            paned, text="Task Queue (sequential, fresh session per task)", padding=4
+        )
+        queue_box.columnconfigure(0, weight=1)
+        queue_box.rowconfigure(0, weight=1)
+
+        q_cols = ("num", "status", "task", "run_id")
+        self.queue_tree = ttk.Treeview(
+            queue_box, columns=q_cols, show="headings", height=4, selectmode="browse"
+        )
+        q_headings = {
+            "num": ("#", 36),
+            "status": ("Status", 82),
+            "task": ("Task", 500),
+            "run_id": ("Run ID", 140),
+        }
+        for cid, (label, width) in q_headings.items():
+            self.queue_tree.heading(cid, text=label)
+            anchor = "center" if cid in ("num", "status") else "w"
+            self.queue_tree.column(cid, width=width, anchor=anchor)
+        self.queue_tree.tag_configure("pending", foreground="#1f2328")
+        self.queue_tree.tag_configure("running", foreground="#1167b1")
+        self.queue_tree.tag_configure("done", foreground="#1e7e34")
+        self.queue_tree.tag_configure("paused", foreground="#9a6700")
+        self.queue_tree.tag_configure("failed", foreground="#cf222e")
+        self.queue_tree.tag_configure("skipped", foreground="#5f6368")
+        q_scroll = ttk.Scrollbar(
+            queue_box, orient=tk.VERTICAL, command=self.queue_tree.yview
+        )
+        self.queue_tree.configure(yscrollcommand=q_scroll.set)
+        self.queue_tree.grid(row=0, column=0, sticky="nsew")
+        q_scroll.grid(row=0, column=1, sticky="ns")
+        self.queue_tree.bind("<Double-1>", lambda _e: self._on_queue_edit())
+        self.queue_tree.bind("<<TreeviewSelect>>", lambda _e: self._update_queue_action_buttons())
+
+        q_ctrl = ttk.Frame(queue_box)
+        q_ctrl.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.queue_add_btn = ttk.Button(q_ctrl, text="Add", width=7, command=self._on_queue_add)
+        self.queue_add_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_edit_btn = ttk.Button(q_ctrl, text="Edit", width=7, command=self._on_queue_edit)
+        self.queue_edit_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_remove_btn = ttk.Button(
+            q_ctrl, text="Remove", width=8, command=self._on_queue_remove
+        )
+        self.queue_remove_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_up_btn = ttk.Button(q_ctrl, text="Up", width=5, command=self._on_queue_move_up)
+        self.queue_up_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_down_btn = ttk.Button(
+            q_ctrl, text="Down", width=6, command=self._on_queue_move_down
+        )
+        self.queue_down_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_clear_done_btn = ttk.Button(
+            q_ctrl, text="Clear Done", width=10, command=self._on_queue_clear_done
+        )
+        self.queue_clear_done_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.queue_clear_btn = ttk.Button(
+            q_ctrl, text="Clear", width=7, command=self._on_queue_clear_all
+        )
+        self.queue_clear_btn.pack(side=tk.LEFT, padx=(0, 10))
+        self.queue_auto_advance_chk = ttk.Checkbutton(
+            q_ctrl,
+            text="Auto-advance",
+            variable=self.queue_auto_advance_var,
+            command=self._on_queue_toggle_auto_advance,
+        )
+        self.queue_auto_advance_chk.pack(side=tk.LEFT, padx=(0, 8))
+        self.queue_pause_after_chk = ttk.Checkbutton(
+            q_ctrl,
+            text="Pause after current",
+            variable=self.queue_pause_after_var,
+            command=self._on_queue_toggle_pause_after,
+        )
+        self.queue_pause_after_chk.pack(side=tk.LEFT, padx=(0, 8))
+        self.queue_run_btn = ttk.Button(
+            q_ctrl, text="Run Queue", width=11, command=self._on_run_queue
+        )
+        self.queue_run_btn.pack(side=tk.RIGHT)
+
+        self.queue_banner_frame = ttk.Frame(queue_box)
+        self.queue_banner_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.queue_banner_lbl = ttk.Label(
+            self.queue_banner_frame,
+            textvariable=self.queue_banner_var,
+            foreground="#9a6700",
+            wraplength=640,
+            justify=tk.LEFT,
+        )
+        self.queue_banner_lbl.pack(side=tk.LEFT, padx=(0, 8))
+        self.queue_stop_btn = ttk.Button(
+            self.queue_banner_frame, text="Stop Queue", width=11, command=self._on_queue_stop
+        )
+        self.queue_stop_btn.pack(side=tk.RIGHT)
+        self.queue_skip_btn = ttk.Button(
+            self.queue_banner_frame, text="Skip", width=7, command=self._on_queue_skip
+        )
+        self.queue_skip_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        self.queue_retry_btn = ttk.Button(
+            self.queue_banner_frame, text="Retry", width=7, command=self._on_queue_retry
+        )
+        self.queue_retry_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        self.queue_banner_frame.grid_remove()
+
+        paned.add(queue_box, weight=2)
 
         plan_box = ttk.LabelFrame(paned, text="Current Plan / Step", padding=4)
         plan_box.columnconfigure(0, weight=1)
@@ -1232,17 +2315,18 @@ class NoKeyAgentGUI:
         rt_tree_frame.columnconfigure(0, weight=1)
         rt_tree_frame.rowconfigure(0, weight=1)
 
-        rt_cols = ("name", "workflow", "preset", "skill", "memory", "workspace")
+        rt_cols = ("name", "workflow", "preset", "skill", "model", "memory", "workspace")
         self.routines_tree = ttk.Treeview(
             rt_tree_frame, columns=rt_cols, show="headings", selectmode="browse"
         )
         rt_headings = {
-            "name": ("Name", 160),
-            "workflow": ("Workflow", 80),
-            "preset": ("Preset", 90),
-            "skill": ("Skill", 130),
-            "memory": ("Memory", 70),
-            "workspace": ("Workspace", 260),
+            "name": ("Name", 150),
+            "workflow": ("Workflow", 75),
+            "preset": ("Preset", 85),
+            "skill": ("Skill", 120),
+            "model": ("Model", 110),
+            "memory": ("Memory", 65),
+            "workspace": ("Workspace", 240),
         }
         for cid, (label, width) in rt_headings.items():
             self.routines_tree.heading(cid, text=label)
@@ -1280,6 +2364,123 @@ class NoKeyAgentGUI:
         )
         self.delete_routine_btn.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(rt_btns, text="Refresh", command=self._refresh_routines_tab).pack(side=tk.LEFT)
+
+        # --- Tab 4: Settings ---
+        settings_tab = ttk.Frame(self.notebook, padding=8)
+        settings_tab.columnconfigure(0, weight=1)
+        settings_tab.rowconfigure(2, weight=1)
+        self.notebook.add(settings_tab, text="Settings")
+
+        model_frame = ttk.LabelFrame(settings_tab, text="Active Model & Override", padding=8)
+        model_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        model_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(model_frame, text="Model:").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.settings_model_cb = ttk.Combobox(
+            model_frame,
+            textvariable=self.settings_model_var,
+            values=[],
+            state="readonly",
+            width=26,
+        )
+        self.settings_model_cb.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        self.settings_model_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_settings_model_changed())
+
+        self.settings_apply_btn = ttk.Button(
+            model_frame, text="Apply & Reload Bridge", command=self._on_settings_apply_reload
+        )
+        self.settings_apply_btn.grid(row=0, column=2, padx=(0, 6))
+        self.settings_test_copy_btn = ttk.Button(
+            model_frame, text="Test Copy", command=self._on_settings_test_copy
+        )
+        self.settings_test_copy_btn.grid(row=0, column=3, padx=(0, 6))
+        ttk.Button(model_frame, text="Refresh", command=self._refresh_settings_tab).grid(row=0, column=4)
+
+        ttk.Label(
+            model_frame,
+            textvariable=self.settings_meta_var,
+            foreground="#444444",
+            wraplength=920,
+            justify=tk.LEFT,
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
+        tpl_frame = ttk.LabelFrame(settings_tab, text="Model Template Fields", padding=8)
+        tpl_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        tpl_frame.columnconfigure(1, weight=1)
+        tpl_frame.columnconfigure(3, weight=1)
+
+        ttk.Label(tpl_frame, text="Display Name:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=(0, 4))
+        ttk.Entry(tpl_frame, textvariable=self.settings_display_name_var).grid(
+            row=0, column=1, sticky="ew", padx=(0, 12), pady=(0, 4)
+        )
+        ttk.Label(tpl_frame, text="Window Title Hint:").grid(row=0, column=2, sticky="w", padx=(0, 6), pady=(0, 4))
+        ttk.Entry(tpl_frame, textvariable=self.settings_title_hint_var).grid(
+            row=0, column=3, sticky="ew", pady=(0, 4)
+        )
+
+        ttk.Label(tpl_frame, text="Stop Detect Mode:").grid(row=1, column=0, sticky="w", padx=(0, 6))
+        ttk.Combobox(
+            tpl_frame,
+            textvariable=self.settings_stop_mode_var,
+            values=sorted(VALID_STOP_DETECT_MODES),
+            state="readonly",
+            width=16,
+        ).grid(row=1, column=1, sticky="w", padx=(0, 12))
+        ttk.Label(tpl_frame, text="Send Method:").grid(row=1, column=2, sticky="w", padx=(0, 6))
+        ttk.Combobox(
+            tpl_frame,
+            textvariable=self.settings_send_method_var,
+            values=sorted(VALID_SEND_METHODS),
+            state="readonly",
+            width=14,
+        ).grid(row=1, column=3, sticky="w")
+
+        ttk.Checkbutton(
+            tpl_frame,
+            text="Focus chat input box before executing copy steps",
+            variable=self.settings_focus_input_var,
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+        steps_frame = ttk.LabelFrame(
+            settings_tab,
+            text="Copy Steps JSON (click_point / wait / key_repeat / hotkey)",
+            padding=8,
+        )
+        steps_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        steps_frame.columnconfigure(0, weight=1)
+        steps_frame.rowconfigure(0, weight=1)
+
+        self.settings_copy_steps_text = tk.Text(steps_frame, height=9, wrap=tk.NONE, font=("Consolas", 9))
+        steps_scroll = ttk.Scrollbar(steps_frame, orient=tk.VERTICAL, command=self.settings_copy_steps_text.yview)
+        self.settings_copy_steps_text.configure(yscrollcommand=steps_scroll.set)
+        self.settings_copy_steps_text.grid(row=0, column=0, sticky="nsew")
+        steps_scroll.grid(row=0, column=1, sticky="ns")
+
+        settings_btns = ttk.Frame(settings_tab)
+        settings_btns.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        self.settings_save_btn = ttk.Button(
+            settings_btns, text="Save Override", command=self._on_settings_save_override
+        )
+        self.settings_save_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.settings_reset_btn = ttk.Button(
+            settings_btns, text="Reset / Delete Override", command=self._on_settings_reset_override
+        )
+        self.settings_reset_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(
+            settings_tab,
+            textvariable=self.settings_cal_status_var,
+            foreground="#333333",
+            wraplength=920,
+            justify=tk.LEFT,
+        ).grid(row=4, column=0, sticky="w", pady=(0, 2))
+        ttk.Label(
+            settings_tab,
+            textvariable=self.settings_test_copy_var,
+            foreground="#1167b1",
+            wraplength=920,
+            justify=tk.LEFT,
+        ).grid(row=5, column=0, sticky="w")
 
         # --- Row 3: Quick Actions ---
         actions = ttk.Frame(main)
@@ -1365,6 +2566,20 @@ class NoKeyAgentGUI:
         self.use_memory_chk.configure(state=run_state)
         self.run_routine_btn.configure(state=run_state)
         self.delete_routine_btn.configure(state=run_state)
+        if hasattr(self, "settings_model_cb"):
+            self.settings_model_cb.configure(state=combo_state)
+            self.settings_save_btn.configure(state=run_state)
+            self.settings_reset_btn.configure(state=run_state)
+            self.settings_apply_btn.configure(state=run_state)
+            self.settings_test_copy_btn.configure(state=run_state)
+        self.queue_run_btn.configure(state=run_state)
+        self.queue_clear_btn.configure(state=run_state)
+        if is_running:
+            self.queue_retry_btn.configure(state=tk.DISABLED)
+            self.queue_skip_btn.configure(state=tk.DISABLED)
+            self.queue_stop_btn.configure(state=tk.NORMAL)
+        else:
+            self._update_queue_action_buttons()
         self.stop_btn.configure(state=tk.NORMAL if is_running else tk.DISABLED)
 
     def _set_plan_text(self, text: str) -> None:
@@ -1402,6 +2617,7 @@ class NoKeyAgentGUI:
                 workflow=wf,
                 mode=preset,
                 skill_name=skill_name,
+                model_id=self.active_model_id,
                 use_memory=use_mem,
             )
         except Exception as exc:
@@ -1482,6 +2698,56 @@ class NoKeyAgentGUI:
                 block = format_run_summary(summary)
                 self._set_plan_text(block)
                 self._append_log("INFO", f"Run finished with status={summary.get('status', 'done')}.")
+            elif etype == "queue_update":
+                self._render_queue_state(
+                    evt.get("queue", {}),
+                    progress=evt.get("progress"),
+                    paused_reason=str(evt.get("paused_reason", "")),
+                )
+            elif etype == "queue_paused":
+                reason = str(evt.get("reason", ""))
+                err_detail = str(evt.get("error", "")).strip()
+                self._queue_paused_reason = reason
+                if reason == "failed":
+                    msg = f"Queue paused on failed task: {err_detail or 'see log'}. Retry, Skip, or Stop."
+                    self.queue_banner_lbl.configure(foreground="#cf222e")
+                    self.queue_banner_var.set(msg)
+                    self.queue_banner_frame.grid()
+                    self.status_msg_var.set("Queue paused (task failed).")
+                    self._append_log("ERROR", msg)
+                elif reason == "stopped":
+                    msg = f"Queue stopped/paused: {err_detail or 'Stopped by user.'}"
+                    self.queue_banner_lbl.configure(foreground="#9a6700")
+                    self.queue_banner_var.set(msg)
+                    self.queue_banner_frame.grid()
+                    self.status_msg_var.set("Queue paused (stopped).")
+                    self._append_log("WARN", msg)
+                elif reason == "pause_after_current":
+                    msg = "Queue paused after current task. Click Run Queue to continue."
+                    self.queue_banner_lbl.configure(foreground="#9a6700")
+                    self.queue_banner_var.set(msg)
+                    self.queue_banner_frame.grid()
+                    self.status_msg_var.set(msg)
+                    self._append_log("INFO", msg)
+                elif reason == "manual_advance":
+                    msg = "Task finished (Auto-advance is off). Click Run Queue for the next task."
+                    self.queue_banner_lbl.configure(foreground="#9a6700")
+                    self.queue_banner_var.set(msg)
+                    self.queue_banner_frame.grid()
+                    self.status_msg_var.set(msg)
+                    self._append_log("INFO", msg)
+                self._update_queue_action_buttons()
+            elif etype == "queue_complete":
+                done_cnt = int(evt.get("done", 0))
+                skip_cnt = int(evt.get("skipped", 0))
+                msg = f"Queue complete ({done_cnt} done, {skip_cnt} skipped)."
+                self._queue_paused_reason = ""
+                self.queue_banner_var.set("")
+                self.queue_banner_frame.grid_remove()
+                self.status_msg_var.set(msg)
+                self._set_plan_text(msg)
+                self._append_log("INFO", msg)
+                self._update_queue_action_buttons()
             elif etype == "worker_exit":
                 if self._active_modal is not None:
                     self._active_modal.close_silently()
@@ -1490,6 +2756,18 @@ class NoKeyAgentGUI:
                 err = evt.get("error", "")
                 if err:
                     self.status_msg_var.set(f"Worker error: {err}")
+                elif evt.get("queue_mode"):
+                    reason = str(evt.get("paused_reason", ""))
+                    if evt.get("queue_complete"):
+                        self.status_msg_var.set("Queue completed.")
+                    elif reason == "failed":
+                        self.status_msg_var.set("Queue paused (task failed).")
+                    elif reason == "pause_after_current":
+                        self.status_msg_var.set("Queue paused after current task.")
+                    elif reason == "manual_advance":
+                        self.status_msg_var.set("Task finished; waiting for next Run Queue.")
+                    elif reason == "stopped":
+                        self.status_msg_var.set("Queue stopped.")
                 else:
                     self.status_msg_var.set("Run exited.")
                 self._refresh_health_badge()
@@ -1500,7 +2778,327 @@ class NoKeyAgentGUI:
             return
         if not self.controller.running:
             self._refresh_health_badge()
+            if self._pending_test_copy_cmd_id is not None:
+                res = self.controller.read_test_copy_result(self._pending_test_copy_cmd_id)
+                if res is not None:
+                    self._pending_test_copy_cmd_id = None
+                    if res.get("ok"):
+                        preview = str(res.get("preview", "") or "").replace("\n", " ")
+                        if len(preview) > 140:
+                            preview = preview[:137] + "..."
+                        msg = f"Test Copy OK ({res.get('char_count', 0)} chars): {preview}"
+                    else:
+                        msg = f"Test Copy FAILED: {res.get('error', 'unknown error')}"
+                    self.settings_test_copy_var.set(msg)
+                    self._append_log("INFO" if res.get("ok") else "WARN", msg)
         self._health_job = self.root.after(2000, self._poll_health_idle)
+
+    # ---------- Task Queue panel ----------
+
+    def _refresh_queue_panel(self, *, recover_running: bool = False) -> str:
+        q, warn = self.controller.load_task_queue(recover_running=recover_running)
+        self._render_queue_state(q.to_dict())
+        return warn
+
+    def _render_queue_state(
+        self,
+        raw_queue: dict[str, Any],
+        *,
+        progress: str | None = None,
+        paused_reason: str = "",
+    ) -> None:
+        tk = self.tk
+        try:
+            q = TaskQueue.from_dict(raw_queue) if raw_queue else TaskQueue()
+        except QueueError:
+            q = TaskQueue()
+
+        selected = self.queue_tree.selection()
+        selected_id = selected[0] if selected else None
+        for iid in self.queue_tree.get_children():
+            self.queue_tree.delete(iid)
+        self._queue_items_by_id = {}
+
+        for idx, item in enumerate(q.items):
+            self._queue_items_by_id[item.id] = item
+            preview = item.text.replace("\n", " ").strip()
+            if len(preview) > 120:
+                preview = preview[:117] + "..."
+            status_label = STATUS_LABELS.get(item.status, item.status.title())
+            run_label = item.run_id or "-"
+            self.queue_tree.insert(
+                "",
+                tk.END,
+                iid=item.id,
+                values=(idx + 1, status_label, preview, run_label),
+                tags=(item.status,),
+            )
+        if selected_id and selected_id in self._queue_items_by_id:
+            self.queue_tree.selection_set(selected_id)
+
+        self.queue_auto_advance_var.set(bool(q.auto_advance))
+        self.queue_pause_after_var.set(bool(q.pause_after_current))
+        self.queue_progress_var.set(progress if progress is not None else format_queue_progress(q))
+
+        if paused_reason:
+            self._queue_paused_reason = paused_reason
+        unresolved = [it for it in q.items if it.status in ("failed", "paused")]
+        if unresolved and not self.controller.running:
+            first = unresolved[0]
+            err_txt = first.error or first.status
+            color = "#cf222e" if first.status == "failed" else "#9a6700"
+            self.queue_banner_lbl.configure(foreground=color)
+            self.queue_banner_var.set(
+                f"{STATUS_LABELS.get(first.status, first.status)}: {err_txt} (Retry, Skip, or Stop)"
+            )
+            self.queue_banner_frame.grid()
+        elif not unresolved and self._queue_paused_reason not in (
+            "pause_after_current",
+            "manual_advance",
+        ):
+            self.queue_banner_var.set("")
+            self.queue_banner_frame.grid_remove()
+        self._update_queue_action_buttons()
+
+    def _selected_queue_item_id(self) -> str | None:
+        sel = self.queue_tree.selection()
+        return sel[0] if sel else None
+
+    def _has_recoverable_queue_item(self) -> bool:
+        return any(
+            it.status in ("failed", "paused") for it in self._queue_items_by_id.values()
+        )
+
+    def _update_queue_action_buttons(self) -> None:
+        tk = self.tk
+        is_running = self.controller.running
+        has_pending = any(it.status == "pending" for it in self._queue_items_by_id.values())
+        has_recoverable = self._has_recoverable_queue_item()
+        sel_id = self._selected_queue_item_id()
+        sel_item = self._queue_items_by_id.get(sel_id) if sel_id else None
+        sel_recoverable = sel_item is not None and sel_item.status in ("failed", "paused")
+
+        self.queue_run_btn.configure(
+            state=(tk.NORMAL if (has_pending and not is_running) else tk.DISABLED)
+        )
+        self.queue_clear_btn.configure(
+            state=(tk.NORMAL if (self._queue_items_by_id and not is_running) else tk.DISABLED)
+        )
+        can_recover = (has_recoverable or sel_recoverable) and not is_running
+        self.queue_retry_btn.configure(state=tk.NORMAL if can_recover else tk.DISABLED)
+        self.queue_skip_btn.configure(state=tk.NORMAL if can_recover else tk.DISABLED)
+        self.queue_stop_btn.configure(
+            state=tk.NORMAL if (is_running or has_recoverable) else tk.DISABLED
+        )
+
+    def _open_queue_task_dialog(self, title: str, initial_text: str = "") -> str | None:
+        tk = self.tk
+        ttk = self.ttk
+        result: dict[str, str | None] = {"text": None}
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.geometry("520x260")
+        win.transient(self.root)
+        win.grab_set()
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill=tk.BOTH, expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+        ttk.Label(frame, text="Task prompt:").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        txt = tk.Text(frame, height=8, wrap=tk.WORD, font=("Segoe UI", 9))
+        txt.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+        if initial_text:
+            txt.insert("1.0", initial_text)
+        btns = ttk.Frame(frame)
+        btns.grid(row=2, column=0, sticky="e")
+
+        def _ok() -> None:
+            val = txt.get("1.0", tk.END).strip()
+            if not val:
+                self.messagebox.showwarning("Empty Task", "Task text cannot be empty.", parent=win)
+                return
+            result["text"] = val
+            win.destroy()
+
+        ttk.Button(btns, text="OK", width=10, command=_ok).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Cancel", width=10, command=win.destroy).pack(side=tk.LEFT)
+        txt.focus_set()
+        self.root.wait_window(win)
+        return result["text"]
+
+    def _on_queue_add(self) -> None:
+        task_text = self.task_text.get("1.0", self.tk.END).strip()
+        if not task_text:
+            entered = self._open_queue_task_dialog("Add Queue Task")
+            if not entered:
+                return
+            task_text = entered
+        try:
+            q, _item = self.controller.add_queue_task(task_text)
+        except Exception as exc:
+            self.messagebox.showerror("Add Queue Task Failed", str(exc))
+            return
+        self._render_queue_state(q.to_dict())
+        self.status_msg_var.set(f"Added task to queue ({len(q.items)} total).")
+
+    def _on_queue_edit(self) -> None:
+        item_id = self._selected_queue_item_id()
+        if not item_id or item_id not in self._queue_items_by_id:
+            self.messagebox.showinfo("Task Queue", "Select a queued task to edit.")
+            return
+        current = self._queue_items_by_id[item_id]
+        updated = self._open_queue_task_dialog("Edit Queue Task", current.text)
+        if not updated:
+            return
+        try:
+            q = self.controller.edit_queue_task(item_id, updated)
+        except Exception as exc:
+            self.messagebox.showerror("Edit Queue Task Failed", str(exc))
+            return
+        self._render_queue_state(q.to_dict())
+
+    def _on_queue_remove(self) -> None:
+        item_id = self._selected_queue_item_id()
+        if not item_id:
+            self.messagebox.showinfo("Task Queue", "Select a queued task to remove.")
+            return
+        try:
+            q = self.controller.remove_queue_task(item_id)
+        except Exception as exc:
+            self.messagebox.showerror("Remove Queue Task Failed", str(exc))
+            return
+        self._render_queue_state(q.to_dict())
+
+    def _on_queue_move_up(self) -> None:
+        item_id = self._selected_queue_item_id()
+        if not item_id:
+            return
+        try:
+            q = self.controller.move_queue_task_up(item_id)
+        except Exception as exc:
+            self.messagebox.showerror("Reorder Failed", str(exc))
+            return
+        self._render_queue_state(q.to_dict())
+        self.queue_tree.selection_set(item_id)
+
+    def _on_queue_move_down(self) -> None:
+        item_id = self._selected_queue_item_id()
+        if not item_id:
+            return
+        try:
+            q = self.controller.move_queue_task_down(item_id)
+        except Exception as exc:
+            self.messagebox.showerror("Reorder Failed", str(exc))
+            return
+        self._render_queue_state(q.to_dict())
+        self.queue_tree.selection_set(item_id)
+
+    def _on_queue_clear_done(self) -> None:
+        try:
+            q, removed = self.controller.clear_task_queue(completed_only=True)
+        except Exception as exc:
+            self.messagebox.showerror("Clear Done Failed", str(exc))
+            return
+        self._render_queue_state(q.to_dict())
+        self.status_msg_var.set(f"Cleared {removed} completed/skipped task(s).")
+
+    def _on_queue_clear_all(self) -> None:
+        if not self._queue_items_by_id:
+            return
+        if not self.messagebox.askyesno("Clear Task Queue", "Remove all tasks from the queue?"):
+            return
+        try:
+            q, removed = self.controller.clear_task_queue(completed_only=False)
+        except Exception as exc:
+            self.messagebox.showerror("Clear Queue Failed", str(exc))
+            return
+        self._queue_paused_reason = ""
+        self.queue_banner_var.set("")
+        self.queue_banner_frame.grid_remove()
+        self._render_queue_state(q.to_dict())
+        self.status_msg_var.set(f"Cleared {removed} queued task(s).")
+
+    def _on_queue_toggle_auto_advance(self) -> None:
+        try:
+            self.controller.set_queue_auto_advance(bool(self.queue_auto_advance_var.get()))
+        except Exception as exc:
+            self.messagebox.showerror("Task Queue Error", str(exc))
+
+    def _on_queue_toggle_pause_after(self) -> None:
+        try:
+            self.controller.set_queue_pause_after_current(bool(self.queue_pause_after_var.get()))
+        except Exception as exc:
+            self.messagebox.showerror("Task Queue Error", str(exc))
+
+    def _on_run_queue(self) -> None:
+        ws_raw = self.workspace_var.get().strip()
+        wf = WORKFLOW_LABEL_TO_KEY.get(self.workflow_var.get(), "do")
+        preset = self.mode_var.get().strip().lower()
+        skill = self._selected_skill()
+        skill_name = skill.name if skill is not None else None
+        use_mem = bool(self.use_memory_var.get())
+        auto_adv = bool(self.queue_auto_advance_var.get())
+        try:
+            q = self.controller.start_queue(
+                workspace_path=ws_raw or None,
+                workflow=wf,
+                mode=preset,
+                skill_name=skill_name,
+                model_id=self.active_model_id,
+                use_memory=use_mem,
+                auto_advance=auto_adv,
+            )
+        except Exception as exc:
+            self.messagebox.showerror("Cannot Start Queue", str(exc))
+            return
+        self._queue_paused_reason = ""
+        self.queue_banner_var.set("")
+        self.queue_banner_frame.grid_remove()
+        self._render_queue_state(q.to_dict())
+        self.active_mode_var.set(effective_mode_label(wf, preset, skill))
+        self.state_var.set(State.ENTER.value)
+        self.turn_var.set("0")
+        self._set_running_ui(True)
+        self.status_msg_var.set("Running sequential task queue...")
+        self._append_log("INFO", f"Started sequential task queue ({len(q.items)} item(s), auto_advance={auto_adv}).")
+
+    def _on_queue_retry(self) -> None:
+        sel_id = self._selected_queue_item_id()
+        sel_item = self._queue_items_by_id.get(sel_id) if sel_id else None
+        target_id = sel_id if (sel_item is not None and sel_item.status in ("failed", "paused")) else None
+        try:
+            q = self.controller.retry_failed_task(item_id=target_id)
+        except Exception as exc:
+            self.messagebox.showerror("Retry Failed", str(exc))
+            return
+        self._queue_paused_reason = ""
+        self.queue_banner_var.set("")
+        self.queue_banner_frame.grid_remove()
+        self._render_queue_state(q.to_dict())
+        self._set_running_ui(True)
+        self.status_msg_var.set("Retrying queued task...")
+
+    def _on_queue_skip(self) -> None:
+        sel_id = self._selected_queue_item_id()
+        sel_item = self._queue_items_by_id.get(sel_id) if sel_id else None
+        target_id = sel_id if (sel_item is not None and sel_item.status in ("failed", "paused")) else None
+        try:
+            q = self.controller.skip_failed_task(item_id=target_id)
+        except Exception as exc:
+            self.messagebox.showerror("Skip Failed", str(exc))
+            return
+        self._queue_paused_reason = ""
+        self._render_queue_state(q.to_dict())
+        if self.controller.running:
+            self._set_running_ui(True)
+            self.status_msg_var.set("Skipped failed task; continuing queue...")
+        else:
+            self.status_msg_var.set("Skipped task.")
+
+    def _on_queue_stop(self) -> None:
+        self.controller.stop_queue("Queue stopped by user.")
+        self.status_msg_var.set("Queue stopped.")
+        self._append_log("INFO", "Queue stop requested from GUI.")
 
     # ---------- Project Memory & Saved Routines tabs ----------
 
@@ -1578,12 +3176,13 @@ class NoKeyAgentGUI:
         for r in routines:
             ws_label = r.workspace or "(default)"
             skill_label = r.skill or "-"
+            model_label = r.model or "(default)"
             mem_label = "yes" if r.use_memory else "no"
             self.routines_tree.insert(
                 "",
                 self.tk.END,
                 iid=r.name,
-                values=(r.name, r.workflow, r.preset, skill_label, mem_label, ws_label),
+                values=(r.name, r.workflow, r.preset, skill_label, model_label, mem_label, ws_label),
             )
         if not routines:
             self.routine_detail_var.set(
@@ -1603,7 +3202,10 @@ class NoKeyAgentGUI:
         rt = self._selected_routine()
         if rt is None:
             return
-        parts = [f"Routine '{rt.name}' ({rt.workflow}/{rt.preset}, memory={'on' if rt.use_memory else 'off'})"]
+        model_label = rt.model or "(active default)"
+        parts = [
+            f"Routine '{rt.name}' ({rt.workflow}/{rt.preset}, model={model_label}, memory={'on' if rt.use_memory else 'off'})"
+        ]
         if rt.description:
             parts.append(f"Description: {rt.description}")
         preview = rt.task_template.replace("\n", " ")
@@ -1624,12 +3226,17 @@ class NoKeyAgentGUI:
         self.mode_var.set(rt.preset)
         self.skill_var.set(rt.skill if rt.skill in self._skills_by_name else "(None)")
         self.use_memory_var.set(rt.use_memory)
+        if rt.model:
+            self.active_model_id = rt.model
+            self.controller.active_model_id = rt.model
         self.task_text.delete("1.0", self.tk.END)
         self.task_text.insert("1.0", rt.task_template)
         self._update_skill_info()
         self._update_mode_display()
         self._refresh_memory_tab()
-        self.status_msg_var.set(f"Loaded routine '{rt.name}' into setup.")
+        self._refresh_health_badge()
+        model_note = f" (model={rt.model})" if rt.model else ""
+        self.status_msg_var.set(f"Loaded routine '{rt.name}' into setup{model_note}.")
 
     def _on_run_routine(self) -> None:
         if self.controller.running:
@@ -1645,6 +3252,10 @@ class NoKeyAgentGUI:
             self.messagebox.showerror("Cannot Run Routine", str(exc))
             return
         ws_display = str(machine.sandbox.root)
+        eff_model = loaded.model or getattr(machine, "active_profile", None) or self.active_model_id or "(default)"
+        if loaded.model:
+            self.active_model_id = loaded.model
+            self.controller.active_model_id = loaded.model
         self.workspace_var.set(ws_display)
         self.ws_boundary_var.set(ws_display)
         self.workflow_var.set(WORKFLOW_KEY_TO_LABEL[loaded.workflow])
@@ -1660,11 +3271,14 @@ class NoKeyAgentGUI:
         )
         self.state_var.set(State.ENTER.value)
         self.turn_var.set(str(machine.session.get("turn", 0)))
-        self.status_msg_var.set(f"Running routine '{loaded.name}' ({loaded.preset})...")
+        self.status_msg_var.set(f"Running routine '{loaded.name}' ({loaded.preset}, model={eff_model})...")
         self._set_plan_text(f"Routine '{loaded.name}' started. Waiting for trigger (Ctrl+Alt+S)...")
         self._set_running_ui(True)
         self.notebook.select(0)
-        self._append_log("INFO", f"Started routine '{loaded.name}' (preset={loaded.preset}, workflow={loaded.workflow}).")
+        self._append_log(
+            "INFO",
+            f"Started routine '{loaded.name}' (preset={loaded.preset}, workflow={loaded.workflow}, model={eff_model}).",
+        )
         if mode_note:
             self._append_log("WARN" if mode_note.startswith("WARNING:") else "INFO", mode_note)
 
@@ -1697,7 +3311,11 @@ class NoKeyAgentGUI:
         ttk.Label(frame, text="Description:").grid(row=1, column=0, sticky="w", pady=(0, 6))
         ttk.Entry(frame, textvariable=desc_var).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(0, 6))
 
-        meta_line = f"Workflow: {wf} | Preset: {preset} | Skill: {skill_name or '(none)'} | Workspace: {ws_raw or '(default)'}"
+        model_val = self.active_model_id or ""
+        meta_line = (
+            f"Workflow: {wf} | Preset: {preset} | Skill: {skill_name or '(none)'} "
+            f"| Model: {model_val or '(active default)'} | Workspace: {ws_raw or '(default)'}"
+        )
         ttk.Label(frame, text=meta_line, wraplength=500, foreground="#444444").grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(0, 6)
         )
@@ -1722,6 +3340,7 @@ class NoKeyAgentGUI:
                 task_template=task_box.get("1.0", tk.END).strip(),
                 description=desc_var.get().strip(),
                 use_memory=bool(mem_var.get()),
+                model=model_val,
             )
             try:
                 path = self.controller.save_saved_routine(routine_obj)
@@ -1751,6 +3370,145 @@ class NoKeyAgentGUI:
             return
         self._append_log("INFO", f"Deleted routine '{rt.name}'.")
         self._refresh_routines_tab()
+
+    # ---------- Settings tab ----------
+
+    def _refresh_settings_tab(self) -> None:
+        import json
+
+        try:
+            models = self.controller.list_available_models()
+        except Exception as exc:
+            self.settings_meta_var.set(f"Failed to load models: {exc}")
+            return
+        self._models_by_id = {str(m["model_id"]): m for m in models}
+        ids = sorted(self._models_by_id.keys())
+        self.settings_model_cb.configure(values=ids)
+        if not ids:
+            self.settings_meta_var.set("No model templates found.")
+            return
+        selected = self.active_model_id if self.active_model_id in self._models_by_id else ids[0]
+        self.active_model_id = selected
+        self.controller.active_model_id = selected
+        self.settings_model_var.set(selected)
+        model = self._models_by_id[selected]
+        origin = "built-in (user override)" if (model.get("is_builtin") and model.get("has_user_override")) else (
+            "built-in" if model.get("is_builtin") else "custom user model"
+        )
+        self.settings_meta_var.set(
+            f"Source: {origin} | Path: {model.get('source_path', '')} | "
+            f"Summary: {format_copy_steps_summary(model.get('copy_steps'))}"
+        )
+        self.settings_display_name_var.set(str(model.get("display_name", selected)))
+        self.settings_title_hint_var.set(str(model.get("chat_window_title_hint", "")))
+        self.settings_stop_mode_var.set(str(model.get("stop_detect_mode", "match_idle")))
+        self.settings_send_method_var.set(str(model.get("send_method", "enter")))
+        self.settings_focus_input_var.set(bool(model.get("focus_input_before_copy", True)))
+        self.settings_copy_steps_text.delete("1.0", self.tk.END)
+        self.settings_copy_steps_text.insert(
+            "1.0", json.dumps(model.get("copy_steps", []), indent=2)
+        )
+        cal = self.controller.read_calibration_info(selected)
+        comp = cal.get("completeness") or {"completed_steps": 0, "total_steps": 2, "missing_labels": []}
+        status_txt = "CALIBRATED" if cal.get("calibrated") else "UNCALIBRATED"
+        missing_txt = (", missing: " + ", ".join(comp["missing_labels"])) if comp.get("missing_labels") else ""
+        self.settings_cal_status_var.set(
+            f"Calibration: {status_txt} ({comp.get('completed_steps', 0)}/{comp.get('total_steps', 2)} steps){missing_txt} | {cal.get('path', '')}"
+        )
+
+    def _on_settings_model_changed(self) -> None:
+        chosen = self.settings_model_var.get().strip()
+        if not chosen:
+            return
+        try:
+            self.controller.set_active_model(chosen, export_runtime=True, notify_bridge=False)
+        except Exception as exc:
+            self.messagebox.showerror("Switch Model Failed", str(exc))
+            return
+        self.active_model_id = chosen
+        self._refresh_settings_tab()
+        self._refresh_health_badge()
+        self.status_msg_var.set(f"Active model switched to '{chosen}'.")
+        self._append_log("INFO", f"Active model switched to '{chosen}'.")
+
+    def _on_settings_save_override(self) -> None:
+        import json
+
+        model_id = self.settings_model_var.get().strip()
+        if not model_id:
+            self.messagebox.showwarning("Settings", "Select a model first.")
+            return
+        raw_steps = self.settings_copy_steps_text.get("1.0", self.tk.END).strip()
+        try:
+            parsed_steps = json.loads(raw_steps)
+            norm_steps = normalize_copy_steps(parsed_steps)
+        except Exception as exc:
+            self.messagebox.showerror("Invalid copy_steps JSON", str(exc))
+            return
+        base_model = dict(self._models_by_id.get(model_id, {}))
+        base_model["display_name"] = self.settings_display_name_var.get().strip() or model_id
+        base_model["chat_window_title_hint"] = self.settings_title_hint_var.get().strip()
+        base_model["stop_detect_mode"] = self.settings_stop_mode_var.get().strip() or "match_idle"
+        base_model["send_method"] = self.settings_send_method_var.get().strip() or "enter"
+        base_model["focus_input_before_copy"] = bool(self.settings_focus_input_var.get())
+        base_model["copy_steps"] = norm_steps
+        try:
+            saved_path = self.controller.save_model_template(
+                model_id, base_model, export_runtime=True, notify_bridge=True
+            )
+        except Exception as exc:
+            self.messagebox.showerror("Save Override Failed", str(exc))
+            return
+        self._refresh_settings_tab()
+        self._refresh_health_badge()
+        msg = f"Saved override for '{model_id}' -> {saved_path}"
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _on_settings_reset_override(self) -> None:
+        model_id = self.settings_model_var.get().strip()
+        if not model_id:
+            return
+        if not self.messagebox.askyesno(
+            "Reset / Delete Override",
+            f"Reset/delete user override for model '{model_id}'?",
+        ):
+            return
+        try:
+            res = self.controller.reset_or_delete_model(
+                model_id, export_runtime=True, notify_bridge=True
+            )
+        except Exception as exc:
+            self.messagebox.showerror("Reset Failed", str(exc))
+            return
+        self._refresh_settings_tab()
+        self._refresh_health_badge()
+        msg = f"Model '{model_id}' action={res.get('action', 'done')}."
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _on_settings_apply_reload(self) -> None:
+        model_id = self.settings_model_var.get().strip() or self.active_model_id
+        try:
+            out_path, cmd_id = self.controller.reload_bridge_config(model_id=model_id)
+        except Exception as exc:
+            self.messagebox.showerror("Reload Failed", str(exc))
+            return
+        msg = f"Exported {out_path.name} and sent reload_config (cmd #{cmd_id})."
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _on_settings_test_copy(self) -> None:
+        model_id = self.settings_model_var.get().strip() or self.active_model_id
+        try:
+            cmd_id = self.controller.request_test_copy(model_id=model_id)
+        except Exception as exc:
+            self.messagebox.showerror("Test Copy Failed", str(exc))
+            return
+        self._pending_test_copy_cmd_id = cmd_id
+        msg = f"Sent test_copy (cmd #{cmd_id}); waiting for bridge result..."
+        self.settings_test_copy_var.set(msg)
+        self._append_log("INFO", msg)
 
     # ---------- Quick actions ----------
 
@@ -1933,8 +3691,8 @@ class NoKeyAgentGUI:
         ttk = self.ttk
         win = tk.Toplevel(self.root)
         win.title("Calibration & Bridge Guide")
-        win.geometry("680x440")
-        win.minsize(560, 380)
+        win.geometry("720x520")
+        win.minsize(580, 440)
 
         frame = ttk.Frame(win, padding=12)
         frame.pack(fill=tk.BOTH, expand=True)
@@ -1942,6 +3700,7 @@ class NoKeyAgentGUI:
 
         status_var = tk.StringVar(value="")
         details_var = tk.StringVar(value="")
+        guide_var = tk.StringVar(value="")
 
         status_frame = ttk.LabelFrame(frame, text="Current Calibration State", padding=8)
         status_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
@@ -1955,49 +3714,89 @@ class NoKeyAgentGUI:
             textvariable=details_var,
             font=("Consolas", 9),
             justify=tk.LEFT,
-            wraplength=620,
+            wraplength=660,
         ).grid(row=1, column=0, sticky="w")
 
         guide_frame = ttk.LabelFrame(frame, text="How to Calibrate (AHK Bridge)", padding=8)
         guide_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
         frame.rowconfigure(1, weight=1)
-        guide_text = (
-            "1. Make sure ahk\\bridge.ahk is running and your browser chat tab is open and visible.\n"
-            "2. Step 1 (Chat Input): Hover your mouse over the prompt input box and press Ctrl+Alt+C.\n"
-            "3. Step 2 (Stop/Send Pixel): Make sure the model is IDLE, hover over the Stop/Send icon/button,\n"
-            "   and press Ctrl+Alt+C again to save coordinates and idle pixel color.\n"
-            "4. After calibrating, click Refresh below to confirm the saved values.\n"
-            "5. To start a run: click Start in the GUI, focus the chat window, and press Ctrl+Alt+S.\n"
-            "   (Manual fallback: copy the JSON reply to clipboard and press Ctrl+Alt+M.)"
-        )
-        ttk.Label(guide_frame, text=guide_text, justify=tk.LEFT, wraplength=620).grid(
+        ttk.Label(guide_frame, textvariable=guide_var, justify=tk.LEFT, wraplength=660).grid(
             row=0, column=0, sticky="w"
         )
 
         def _refresh_view() -> None:
             info = self.controller.read_calibration_info()
+            comp = info.get("completeness") or {
+                "complete": False,
+                "missing_labels": [],
+                "completed_steps": 0,
+                "total_steps": 2,
+            }
             if info["calibrated"]:
                 status_var.set("Status: CALIBRATED")
             elif info["warnings"]:
                 status_var.set("Status: NEEDS ATTENTION")
             else:
                 status_var.set("Status: UNCALIBRATED")
+            model_label = info.get("model_id") or "(default)"
             title_hint = info["chat_window_title_hint"] or "(none)"
             cx, cy = info["chat_input"]
             sx, sy = info["stop_btn"]
             px, py = info["copy_btn"]
             stop_col = info["stop_btn_idle_color"] or "(none)"
+            summary = info.get("copy_steps_summary") or "(none)"
+            click_points = info.get("click_points") or []
+            step_coords = info.get("step_coords") or {}
             lines = [
+                f"Model: {model_label} | Steps: {comp['completed_steps']}/{comp['total_steps']}",
                 f"File: {info['path']} ({'present' if info['exists'] else 'missing'})",
                 f"Window: {title_hint}",
                 f"HWND: {info['chat_hwnd']} | Copy mode: {info['copy_mode']}",
+                f"Copy steps: {summary}",
                 f"Chat input: ({cx}, {cy})",
                 f"Stop/Send pixel: ({sx}, {sy}) color={stop_col}",
-                f"Copy button: ({px}, {py})",
             ]
+            for cp in click_points:
+                sid = cp["id"]
+                lbl = cp["label"]
+                pt = step_coords.get(sid)
+                if isinstance(pt, dict):
+                    pt_x = int(pt.get("x", 0) or 0)
+                    pt_y = int(pt.get("y", 0) or 0)
+                    lines.append(f"  - {lbl} ({sid}): ({pt_x}, {pt_y})")
+                else:
+                    lines.append(f"  - {lbl} ({sid}): (uncalibrated)")
+            if not click_points and (px != 0 or py != 0):
+                lines.append(f"Copy button (legacy): ({px}, {py})")
+            if comp.get("missing_labels"):
+                lines.append("Missing: " + ", ".join(comp["missing_labels"]))
             if info["warnings"]:
                 lines.append("Warnings: " + "; ".join(info["warnings"]))
             details_var.set("\n".join(lines))
+
+            total_n = int(comp.get("total_steps", 2) or 2)
+            guide_lines = [
+                "1. Make sure ahk\\bridge.ahk is running and your browser chat tab is open and visible.",
+                f"2. Step 1/{total_n} (Chat Input): Hover over the prompt input box and press Ctrl+Alt+C.",
+                f"3. Step 2/{total_n} (Stop/Send Pixel): Ensure the model is IDLE, hover over the Stop/Send icon/button,",
+                "   and press Ctrl+Alt+C again to save coordinates and idle pixel color.",
+            ]
+            next_num = 4
+            for idx, cp in enumerate(click_points, start=3):
+                guide_lines.append(
+                    f"{next_num}. Step {idx}/{total_n} ({cp['label']}): Hover over \"{cp['label']}\" and press Ctrl+Alt+C."
+                )
+                next_num += 1
+            guide_lines.append(
+                f"{next_num}. After calibrating, click Refresh below to confirm the saved values."
+            )
+            guide_lines.append(
+                f"{next_num + 1}. To start a run: click Start in the GUI, focus the chat window, and press Ctrl+Alt+S."
+            )
+            guide_lines.append(
+                "   (Manual fallback: copy the JSON reply to clipboard and press Ctrl+Alt+M.)"
+            )
+            guide_var.set("\n".join(guide_lines))
             self._refresh_health_badge()
 
         def _reset_calibration() -> None:
@@ -2006,9 +3805,10 @@ class NoKeyAgentGUI:
                     "Run Active", "Stop the active run before resetting calibration.", parent=win
                 )
                 return
+            cal_path = self.controller.get_calibration_path()
             if not self.messagebox.askyesno(
                 "Reset Calibration",
-                "Delete state\\ahk_calibration.json so you can recalibrate from scratch with Ctrl+Alt+C?",
+                f"Delete {cal_path} so you can recalibrate from scratch with Ctrl+Alt+C?",
                 parent=win,
             ):
                 return
@@ -2018,9 +3818,9 @@ class NoKeyAgentGUI:
                 self.messagebox.showerror("Reset Failed", str(exc), parent=win)
                 return
             msg = (
-                "Cleared state\\ahk_calibration.json. Press Ctrl+Alt+C in your chat window to recalibrate."
+                f"Cleared {cal_path}. Press Ctrl+Alt+C in your chat window to recalibrate."
                 if removed
-                else "No state\\ahk_calibration.json file found."
+                else f"No calibration file found at {cal_path}."
             )
             self._append_log("INFO", msg)
             self.status_msg_var.set(msg)
@@ -2068,9 +3868,10 @@ def launch_gui(
     workflow_override: str | None = None,
     skill_name: str | None = None,
     use_memory_override: bool | None = None,
+    model_override: str | None = None,
 ) -> int:
     """Create and run the tkinter desktop control window."""
-    controller = GuiController(settings, repo_root=repo_root)
+    controller = GuiController(settings, repo_root=repo_root, model_id=model_override)
     app = NoKeyAgentGUI(
         controller,
         initial_workspace=workspace_override,
@@ -2078,6 +3879,7 @@ def launch_gui(
         initial_mode=mode_override,
         initial_skill=skill_name,
         initial_use_memory=use_memory_override,
+        initial_model=model_override,
     )
     app.mainloop()
     return 0

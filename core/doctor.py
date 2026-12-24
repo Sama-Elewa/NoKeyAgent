@@ -15,11 +15,15 @@ from core.profiles import (
     VALID_COPY_MODES,
     VALID_SEND_METHODS,
     VALID_STOP_DETECT_MODES,
+    calibration_completeness,
+    extract_click_points,
     extract_profile_selectors,
+    format_copy_steps_summary,
     get_profiles_dir,
     list_profiles,
-    load_profile,
+    load_model,
     merge_ahk_config,
+    resolve_calibration_path,
 )
 from core.sanitizer import safe_read_json, safe_read_text
 from core.state_machine import PROTECTED_REPO_DIRS, validate_workspace_path
@@ -366,6 +370,8 @@ def _check_repo_paths(
 def _check_active_profile(
     repo_root: Path,
     settings: dict[str, Any],
+    *,
+    state_dir: Path | None = None,
 ) -> tuple[DoctorCheck, dict[str, Any] | None]:
     profiles_dir = get_profiles_dir(repo_root)
     if "profile" not in settings or settings.get("profile") is None:
@@ -376,7 +382,7 @@ def _check_active_profile(
                 name="active_profile",
                 status="warn",
                 summary=f"No 'profile' selected in config/settings.json (falling back to built-in defaults).{avail_msg}",
-                fix="Add \"profile\": \"gemini_firefox\" to config/settings.json.",
+                fix="Add \"profile\": \"gemini\" (or \"gemini_firefox\") to config/settings.json.",
             ),
             None,
         )
@@ -387,18 +393,20 @@ def _check_active_profile(
                 name="active_profile",
                 status="error",
                 summary=f"Invalid 'profile' value in config/settings.json: {raw_profile!r}",
-                fix="Set \"profile\" to a valid profile name in ahk/profiles/ (e.g., \"gemini_firefox\").",
+                fix="Set \"profile\" to a valid model/profile name in ahk/profiles/ (e.g., \"gemini\").",
             ),
             None,
         )
     try:
-        profile_data = load_profile(raw_profile, profiles_dir)
+        profile_data = load_model(
+            raw_profile, profiles_dir=profiles_dir, state_dir=state_dir
+        )
     except ProfileError as exc:
         available = list_profiles(profiles_dir)
         fix_hint = (
             f"Create ahk/profiles/{raw_profile}.json or switch 'profile' to one of: {', '.join(available)}."
             if available
-            else "Restore ahk/profiles/gemini_firefox.json from git."
+            else "Restore ahk/profiles/gemini.json from git."
         )
         return (
             DoctorCheck(
@@ -416,14 +424,23 @@ def _check_active_profile(
     override_note = (
         f" (settings.ahk overrides: {', '.join(overridden)})" if overridden else ""
     )
+    clean_name = raw_profile.strip().removesuffix(".json")
+    origin = (
+        f"state/models/{clean_name}.json"
+        if profile_data.get("has_user_override")
+        else f"ahk/profiles/{clean_name}.json"
+    )
+    steps_txt = format_copy_steps_summary(profile_data.get("copy_steps"))
     return (
         DoctorCheck(
             name="active_profile",
             status="ok",
             summary=(
-                f"Loaded ahk/profiles/{raw_profile.strip().removesuffix('.json')}.json "
-                f"(copy_mode={profile_data['copy_mode']}, stop_detect_mode={profile_data['stop_detect_mode']}, "
-                f"send_method={profile_data['send_method']}){override_note}."
+                f"Loaded {origin} "
+                f"(copy_mode={profile_data.get('copy_mode', 'keyboard')}, "
+                f"stop_detect_mode={profile_data['stop_detect_mode']}, "
+                f"send_method={profile_data['send_method']}, "
+                f"steps={steps_txt}){override_note}."
             ),
         ),
         profile_data,
@@ -460,10 +477,18 @@ def _check_calibration(
     state_dir: Path,
     effective_cfg: dict[str, Any],
     *,
+    model_data: dict[str, Any] | None = None,
+    model_id: str | None = None,
     now_ts: float,
     max_age_days: float,
 ) -> DoctorCheck:
-    cal_path = state_dir / "ahk_calibration.json"
+    legacy_path = state_dir / "ahk_calibration.json"
+    try:
+        cal_path = resolve_calibration_path(state_dir, model_id)
+    except ProfileError:
+        cal_path = legacy_path
+    if not cal_path.exists() and model_data is None and legacy_path.exists():
+        cal_path = legacy_path
     if not cal_path.exists():
         return DoctorCheck(
             name="calibration",
@@ -478,14 +503,14 @@ def _check_calibration(
             name="calibration",
             status="error",
             summary=f"Invalid JSON in {cal_path.name}: {exc}",
-            fix="Delete state\\ahk_calibration.json and recalibrate with Ctrl+Alt+C.",
+            fix=f"Delete {cal_path} and recalibrate with Ctrl+Alt+C.",
         )
     if not isinstance(cal, dict):
         return DoctorCheck(
             name="calibration",
             status="error",
             summary=f"{cal_path.name} is empty or not a JSON object.",
-            fix="Delete state\\ahk_calibration.json and recalibrate with Ctrl+Alt+C.",
+            fix=f"Delete {cal_path} and recalibrate with Ctrl+Alt+C.",
         )
 
     age_days = max(0.0, (now_ts - cal_path.stat().st_mtime) / 86400.0)
@@ -509,9 +534,26 @@ def _check_calibration(
     if is_zero_pair("stop_btn_x", "stop_btn_y"):
         issues.append("stop_btn_x/y are (0, 0) or missing")
         fixes.append("run Ctrl+Alt+C Step 2 over the idle Stop/Send pixel")
-    if copy_mode == "click" and is_zero_pair("copy_btn_x", "copy_btn_y"):
+
+    click_points = extract_click_points(merged.get("copy_steps"))
+    comp = calibration_completeness(merged, cal)
+    has_non_legacy_clicks = any(cp["id"] != "copy_button" for cp in click_points)
+    if has_non_legacy_clicks or isinstance(cal.get("step_coords"), dict):
+        step_coords = cal.get("step_coords") if isinstance(cal.get("step_coords"), dict) else {}
+        for cp in click_points:
+            pt = step_coords.get(cp["id"])
+            if (
+                not isinstance(pt, dict)
+                or not _is_plain_int(pt.get("x", 0))
+                or not _is_plain_int(pt.get("y", 0))
+                or (pt.get("x", 0) == 0 and pt.get("y", 0) == 0)
+            ):
+                issues.append(f"missing click_point '{cp['label']}' ({cp['id']})")
+                fixes.append("press Ctrl+Alt+C to complete all calibration steps for the active model")
+    elif copy_mode == "click" and is_zero_pair("copy_btn_x", "copy_btn_y"):
         issues.append("copy_btn_x/y are (0, 0) or missing for click copy mode")
-        fixes.append("set copy_btn_x/y in config\\settings.json or switch copy_mode to 'keyboard'")
+        fixes.append("press Ctrl+Alt+C to calibrate the copy button or switch copy_mode to 'keyboard'")
+
     if not _is_plain_int(cal.get("chat_hwnd", 0)) or int(cal.get("chat_hwnd", 0)) == 0:
         issues.append("chat_hwnd is 0 or missing")
         fixes.append("recalibrate over the target browser window with Ctrl+Alt+C")
@@ -519,18 +561,19 @@ def _check_calibration(
         issues.append(f"calibration is {age_days:.1f} days old (> {max_age_days:.0f} days)")
         fixes.append("press Ctrl+Alt+C if the browser window moved, resized, or reopened")
 
+    steps_note = f", steps={comp['completed_steps']}/{comp['total_steps']}" if click_points else ""
     if issues:
         return DoctorCheck(
             name="calibration",
             status="warn",
-            summary=f"{cal_path.name} ({age_days:.1f}d old, copy_mode={copy_mode}): " + "; ".join(issues),
+            summary=f"{cal_path.name} ({age_days:.1f}d old, copy_mode={copy_mode}{steps_note}): " + "; ".join(issues),
             fix="; ".join(dict.fromkeys(fixes)) + ".",
         )
     return DoctorCheck(
         name="calibration",
         status="ok",
         summary=(
-            f"{cal_path.name} present ({age_days:.1f}d old, copy_mode={copy_mode}, "
+            f"{cal_path.name} present ({age_days:.1f}d old, copy_mode={copy_mode}{steps_note}, "
             f"hwnd={cal['chat_hwnd']}, input=({cal['chat_input_x']},{cal['chat_input_y']}))."
         ),
     )
@@ -662,7 +705,9 @@ def run_doctor(
         report.checks.append(paths_check)
         if checked_paths:
             resolved_paths = checked_paths
-        profile_check, profile_data = _check_active_profile(resolved_repo, settings)
+        profile_check, profile_data = _check_active_profile(
+            resolved_repo, settings, state_dir=resolved_paths["state_dir"]
+        )
         report.checks.append(profile_check)
     else:
         report.checks.append(
@@ -689,10 +734,18 @@ def run_doctor(
         ahk_overrides=(settings.get("ahk") if isinstance(settings, dict) and isinstance(settings.get("ahk"), dict) else None),
         defaults=DEFAULT_AHK_CONFIG,
     )
+    raw_model = settings.get("profile") if isinstance(settings, dict) else None
+    active_model_id = (
+        raw_model.strip()
+        if isinstance(raw_model, str) and raw_model.strip()
+        else None
+    )
     report.checks.append(
         _check_calibration(
             resolved_paths["state_dir"],
             effective_cfg,
+            model_data=profile_data,
+            model_id=active_model_id,
             now_ts=now,
             max_age_days=max_cal_age_days,
         )

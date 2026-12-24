@@ -1,5 +1,9 @@
 state/session.json
+state/task_queue.json
 state/ahk_calibration.json
+state/ahk_runtime.json
+state/models/
+state/calibrations/
 state/backups/
 state/history/
 state/memory/

@@ -241,6 +241,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow --undo-run / --undo-last to delete newly created files even if modified later.",
     )
+    parser.add_argument(
+        "--model",
+        default=None,
+        metavar="MODEL_ID",
+        help="Override the active model template for this run (e.g., gemini, chatgpt, copilot, duck_ai).",
+    )
     return parser
 
 
@@ -460,6 +466,11 @@ def main(argv: list[str] | None = None) -> int:
                 workflow_override=workflow_override,
                 skill=selected_skill,
                 use_memory_override=eff_mem_override,
+                model_override=(
+                    args.model
+                    if args.model is not None
+                    else (routine.model or None)
+                ),
             )
         except (RoutineError, SkillError, ValueError, OSError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -523,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                 workflow_override=workflow_override,
                 skill_name=selected_skill.name if selected_skill is not None else None,
                 use_memory_override=use_memory_override,
+                model_override=args.model,
             )
         finally:
             _stop_heartbeat_thread(hb_path, hb_stop, hb_thread)
@@ -535,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
             workflow_override=workflow_override,
             skill=selected_skill,
             use_memory_override=use_memory_override,
+            model_override=args.model,
         )
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

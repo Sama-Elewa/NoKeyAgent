@@ -282,6 +282,7 @@ class TestStateMachineAndWorkspaceGuard(unittest.TestCase):
             workflow="do",
             preset="auto",
             skill=None,
+            model="",
             use_memory=False,
             task_template="Do demo task",
         )

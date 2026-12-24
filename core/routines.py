@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from core.permissions import VALID_PRESETS
+from core.profiles import ProfileError, normalize_profile_name
 from core.sanitizer import atomic_write_json, safe_read_text
 from core.skills import PRESET_RANK, SkillError, validate_skill_name
 
@@ -26,7 +27,7 @@ REQUIRED_ROUTINE_FIELDS = frozenset(
         "task_template",
     }
 )
-OPTIONAL_ROUTINE_FIELDS = frozenset({"description", "use_memory"})
+OPTIONAL_ROUTINE_FIELDS = frozenset({"description", "use_memory", "model"})
 ALL_ROUTINE_FIELDS = REQUIRED_ROUTINE_FIELDS | OPTIONAL_ROUTINE_FIELDS
 
 _ROUTINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -58,6 +59,7 @@ class Routine:
     task_template: str
     description: str = ""
     use_memory: bool = False
+    model: str = ""
     path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -70,6 +72,7 @@ class Routine:
             "task_template": self.task_template,
             "description": self.description,
             "use_memory": self.use_memory,
+            "model": self.model,
         }
 
 
@@ -196,6 +199,21 @@ def validate_routine_data(
     if not isinstance(use_memory, bool):
         raise RoutineError("Routine field 'use_memory' must be a boolean.")
 
+    model_raw = raw.get("model", "")
+    if model_raw is None:
+        model = ""
+    elif isinstance(model_raw, str):
+        cleaned_model = model_raw.strip()
+        if not cleaned_model:
+            model = ""
+        else:
+            try:
+                model = normalize_profile_name(cleaned_model)
+            except ProfileError as exc:
+                raise RoutineError(f"Invalid routine 'model': {exc}") from exc
+    else:
+        raise RoutineError("Routine field 'model' must be a string or null.")
+
     return {
         "name": name,
         "workspace": workspace,
@@ -205,6 +223,7 @@ def validate_routine_data(
         "task_template": task_template,
         "description": description,
         "use_memory": use_memory,
+        "model": model,
     }
 
 
@@ -241,6 +260,7 @@ def load_routine(state_dir: Path | str, name: str) -> Routine:
         task_template=validated["task_template"],
         description=validated["description"],
         use_memory=validated["use_memory"],
+        model=validated["model"],
         path=path,
     )
 
@@ -337,6 +357,7 @@ def format_routine_summary(
         f"  Permissions: {effective_preset} (routine: {routine.preset})",
         f"  Skill:       {routine.skill or '(none)'}",
         f"  Memory:      {'enabled' if routine.use_memory else 'disabled'}",
+        f"  Model:       {routine.model or '(active default)'}",
     ]
     if routine.description:
         lines.append(f"  Description: {routine.description}")

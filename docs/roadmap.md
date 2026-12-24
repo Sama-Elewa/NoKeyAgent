@@ -12,6 +12,18 @@
   - Launched strictly by explicit user action (`--run-routine <name>` or one click in the GUI **Saved Routines** tab).
   - Always honors the routine's permission preset and never silently widens permissions or auto-approves risky steps.
 
+## Phase 9 (Implemented): Sequential Task Queue
+
+- **Task Queue Model & Persistence (`core/task_queue.py`)**:
+  - Schema v1 queue persisted atomically to `state/task_queue.json` (git-ignored) with CRUD, reordering, retry reset, progress formatting, and status transitions (`pending`, `running`, `done`, `paused`, `failed`, `skipped`).
+- **Fresh Session Per Task & State Machine Hooks (`core/state_machine.py`)**:
+  - Supports per-run `quit_ahk_on_exit`, `standalone_task_notice` (injected as `context.note` on auto-advanced task 2+), `fail_on_blocked`, and `last_run_summary`.
+  - Each queued task clears `state/session.json` before starting so every task runs in a clean session.
+- **Sequential Controller & GUI Panel (`core/gui.py`)**:
+  - Shared workflow, workspace, permission preset, skill, and memory settings across the queue.
+  - Gates `quit_ahk` until the final task finishes cleanly (or explicit user stop), supports **Auto-advance** and **Pause after current**, and surfaces **Retry / Skip / Stop** recovery banners on failed or paused tasks.
+  - Automatically marks stale `running` items as `paused` on reload after an unexpected exit.
+
 ## Deferred: Scheduled Background Tasks
 
 **Status:** Deferred (design note only — not implemented).

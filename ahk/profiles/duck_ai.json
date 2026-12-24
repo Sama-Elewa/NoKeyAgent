@@ -1,0 +1,21 @@
+{
+  "model_id": "duck_ai",
+  "name": "duck_ai",
+  "display_name": "Duck.ai (Ctrl+Shift+C)",
+  "description": "Duck.ai web UI focusing chat input before sending Ctrl+Shift+C to copy.",
+  "site": "Duck.ai",
+  "chat_window_title_hint": "Duck.ai",
+  "stop_detect_mode": "match_idle",
+  "send_method": "enter",
+  "focus_input_before_copy": true,
+  "copy_mode": "keyboard",
+  "copy_focus_key": "Tab",
+  "copy_focus_steps": 3,
+  "copy_steps": [
+    {
+      "type": "hotkey",
+      "modifiers": ["ctrl", "shift"],
+      "key": "c"
+    }
+  ]
+}

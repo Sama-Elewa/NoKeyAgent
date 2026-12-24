@@ -1,0 +1,30 @@
+{
+  "model_id": "copilot",
+  "name": "copilot",
+  "display_name": "Copilot (Scroll + Copy Click)",
+  "description": "Microsoft Copilot web UI using scroll-to-bottom and copy button click calibration.",
+  "site": "Microsoft Copilot",
+  "chat_window_title_hint": "Copilot",
+  "stop_detect_mode": "match_idle",
+  "send_method": "enter",
+  "focus_input_before_copy": true,
+  "copy_mode": "click",
+  "copy_focus_key": "Tab",
+  "copy_focus_steps": 3,
+  "copy_steps": [
+    {
+      "type": "click_point",
+      "id": "scroll_bottom",
+      "label": "Scroll to bottom button"
+    },
+    {
+      "type": "wait",
+      "duration_ms": 2000
+    },
+    {
+      "type": "click_point",
+      "id": "copy_button",
+      "label": "Copy button"
+    }
+  ]
+}

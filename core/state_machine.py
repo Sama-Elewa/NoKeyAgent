@@ -21,7 +21,14 @@ from core.permissions import (
     normalize_approval_response,
     parse_permissions_config,
 )
-from core.profiles import load_effective_ahk_config
+from core.profiles import (
+    calibration_completeness,
+    export_runtime_config,
+    extract_click_points,
+    load_effective_ahk_config,
+    normalize_profile_name,
+    resolve_calibration_path,
+)
 from core.sandbox import WorkspaceSandbox
 from core.skills import (
     Skill,
@@ -211,6 +218,10 @@ class AgentStateMachine:
         on_finish: Callable[[dict[str, Any]], Any] | None = None,
         stop_event: threading.Event | None = None,
         use_memory_override: bool | None = None,
+        quit_ahk_on_exit: bool | None = None,
+        standalone_task_notice: str | None = None,
+        fail_on_blocked: bool = False,
+        model_override: str | None = None,
     ) -> None:
         self.settings = settings
         self._on_status_change = on_status_change
@@ -220,6 +231,14 @@ class AgentStateMachine:
             stop_event if stop_event is not None else threading.Event()
         )
         self._stop_reason = "Stopped by user."
+        self.quit_ahk_on_exit: bool | None = quit_ahk_on_exit
+        self.standalone_task_notice: str = (
+            standalone_task_notice.strip()
+            if isinstance(standalone_task_notice, str) and standalone_task_notice.strip()
+            else ""
+        )
+        self.fail_on_blocked: bool = bool(fail_on_blocked)
+        self.last_run_summary: dict[str, Any] | None = None
         paths = settings["paths"]
         self.limits = settings["limits"]
         raw_hist = settings.get("history")
@@ -329,14 +348,20 @@ class AgentStateMachine:
         self.status_path = self.ipc_dir / "status.json"
         self.ahk_event_path = self.ipc_dir / "ahk_event.json"
         self.session_path = self.state_dir / "session.json"
-        self.calibration_path = self.state_dir / "ahk_calibration.json"
-        raw_profile = settings.get("profile")
+        raw_profile = model_override if model_override is not None else settings.get("profile")
         self.active_profile = (
-            raw_profile.strip() if isinstance(raw_profile, str) and raw_profile.strip() else None
+            normalize_profile_name(raw_profile)
+            if isinstance(raw_profile, str) and raw_profile.strip()
+            else None
+        )
+        self.calibration_path = resolve_calibration_path(
+            self.state_dir, self.active_profile
         )
         self.ahk_cfg, self._profile_warnings = load_effective_ahk_config(
             settings,
             repo_root,
+            state_dir=self.state_dir,
+            model_id=self.active_profile,
             calibration_path=self.calibration_path,
         )
         self.needs_attention_failures = max(
@@ -354,6 +379,7 @@ class AgentStateMachine:
         self.ipc_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        self._export_runtime_config()
 
         max_runs_kept = int(self.history_cfg.get("max_runs_kept", DEFAULT_MAX_RUNS_KEPT))
         if run_history is not None:
@@ -474,13 +500,30 @@ class AgentStateMachine:
 
     # ---------- Health & IPC helpers ----------
 
+    def _export_runtime_config(self) -> Path | None:
+        try:
+            return export_runtime_config(
+                self.settings,
+                self.repo_root,
+                state_dir=self.state_dir,
+                model_id=self.active_profile,
+            )
+        except Exception as exc:
+            self.log("WARN", f"Could not export state\\ahk_runtime.json: {exc}")
+            return None
+
     def _compute_initial_health(self) -> tuple[str, str]:
         if self._profile_warnings:
             return "needs_attention", "; ".join(self._profile_warnings)
         if not self.calibration_path.exists():
+            if self.active_profile in (None, "gemini", "gemini_firefox"):
+                return (
+                    "uncalibrated",
+                    f"Calibration file not found ({self.calibration_path.name} or legacy state\\ahk_calibration.json). Run Ctrl+Alt+C in bridge.ahk.",
+                )
             return (
                 "uncalibrated",
-                "state\\ahk_calibration.json not found. Run Ctrl+Alt+C in bridge.ahk.",
+                f"Calibration file not found: {self.calibration_path}. Run Ctrl+Alt+C in bridge.ahk.",
             )
         if (
             int(self.ahk_cfg.get("chat_input_x", 0)) == 0
@@ -490,15 +533,23 @@ class AgentStateMachine:
                 "uncalibrated",
                 "Chat input coordinates are (0, 0). Run Ctrl+Alt+C in bridge.ahk.",
             )
-        if (
-            str(self.ahk_cfg.get("copy_mode", "keyboard")).strip().lower() == "click"
-            and int(self.ahk_cfg.get("copy_btn_x", 0)) == 0
-            and int(self.ahk_cfg.get("copy_btn_y", 0)) == 0
-        ):
-            return (
-                "uncalibrated",
-                "Copy button coordinates are (0, 0) for click mode. Run Ctrl+Alt+C.",
+        comp = calibration_completeness(self.ahk_cfg, self.ahk_cfg)
+        if not comp["complete"]:
+            click_points = extract_click_points(self.ahk_cfg.get("copy_steps"))
+            legacy_copy_ok = (
+                comp["missing_step_ids"] == ["copy_button"]
+                and not any(cp["id"] != "copy_button" for cp in click_points)
+                and (
+                    int(self.ahk_cfg.get("copy_btn_x", 0)) != 0
+                    or int(self.ahk_cfg.get("copy_btn_y", 0)) != 0
+                )
             )
+            if not legacy_copy_ok:
+                missing_txt = ", ".join(comp["missing_labels"])
+                return (
+                    "uncalibrated",
+                    f"Calibration incomplete ({comp['completed_steps']}/{comp['total_steps']}). Missing: {missing_txt}. Run Ctrl+Alt+C.",
+                )
         return "ready", "Calibrated; waiting for bridge confirmation."
 
     def _record_capture_success(self, detail: str) -> None:
@@ -641,6 +692,7 @@ class AgentStateMachine:
             self._finish_summary = reason
             self.log("INFO", f"Stop requested before send/capture: {reason}")
             return False, "stopped", State.EXIT
+        self._export_runtime_config()
         busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
         cmd_id = self._write_status(
             command="send_and_capture",
@@ -769,6 +821,8 @@ class AgentStateMachine:
             context_obj["skill"] = self.skill.name
         if memory_injected:
             context_obj["memory_injected"] = True
+        if self.standalone_task_notice:
+            context_obj["note"] = self.standalone_task_notice
         return f"{init_template}\n\n{json.dumps(context_obj, indent=2, ensure_ascii=False)}\n"
 
     def _build_followup_task(self, task_text: str) -> str:
@@ -1039,7 +1093,7 @@ class AgentStateMachine:
             "type": "protocol_error",
             "turn": int(self.session.get("turn", 0)),
             "error": error_msg,
-            "reminder": "Respond ONLY with one valid JSON object matching {protocol_version: 1, calls: [...]}.",
+            "reminder": 'Respond ONLY with one valid JSON object wrapped inside a ```json ... ``` code fence matching {"protocol_version": 1, "calls": [...]}. "calls" must be non-empty; do not write prose summaries or assume you ran out of tool calls—call ask_user or finish only when appropriate.',
         }
         return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
 
@@ -1444,6 +1498,12 @@ class AgentStateMachine:
 
     def _do_blocked_suspended(self) -> State:
         reason = getattr(self, "_last_block_reason", "").strip()
+        if self.fail_on_blocked:
+            fail_msg = reason or "Task entered blocked suspended state."
+            self._run_status = "failed"
+            self._finish_summary = fail_msg
+            self.log("ERROR", f"Task failed (queue mode): {fail_msg}")
+            return State.EXIT
         if reason:
             msg = f"BLOCKED SUSPENDED ({reason[:100]}) — Ctrl+Alt+S to resume, or copy reply + Ctrl+Alt+M."
         else:
@@ -1496,6 +1556,7 @@ class AgentStateMachine:
             mode=self.permission_gate.preset,
             finish_summary=summary,
         )
+        self.last_run_summary = dict(run_summary)
         summary_block = format_run_summary(run_summary)
         print(summary_block, flush=True)
         try:
@@ -1504,7 +1565,12 @@ class AgentStateMachine:
         except OSError:
             pass
 
-        cmd = "quit_ahk" if self.ahk_cfg.get("quit_ahk_on_finish", True) else "notify"
+        should_quit_ahk = (
+            bool(self.quit_ahk_on_exit)
+            if self.quit_ahk_on_exit is not None
+            else bool(self.ahk_cfg.get("quit_ahk_on_finish", True))
+        )
+        cmd = "quit_ahk" if should_quit_ahk else "notify"
         self._write_status(command=cmd, message=f"EXIT: {summary}", bump_id=True)
         self.log("INFO", f"Done. {summary}")
         try:

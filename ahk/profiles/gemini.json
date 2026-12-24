@@ -1,0 +1,30 @@
+{
+  "model_id": "gemini",
+  "name": "gemini",
+  "display_name": "Gemini (Keyboard)",
+  "description": "Google Gemini web UI using Shift+Tab keyboard navigation (default template).",
+  "site": "Google Gemini",
+  "chat_window_title_hint": "Gemini",
+  "stop_detect_mode": "match_idle",
+  "send_method": "enter",
+  "focus_input_before_copy": true,
+  "copy_mode": "keyboard",
+  "copy_focus_key": "Tab",
+  "copy_focus_steps": 3,
+  "copy_focus_step_delay_ms": 120,
+  "copy_activate_key": "Enter",
+  "copy_steps": [
+    {
+      "type": "key_repeat",
+      "modifiers": ["shift"],
+      "key": "Tab",
+      "count": 3,
+      "step_delay_ms": 120
+    },
+    {
+      "type": "hotkey",
+      "modifiers": [],
+      "key": "Enter"
+    }
+  ]
+}

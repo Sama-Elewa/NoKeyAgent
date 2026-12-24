@@ -64,7 +64,7 @@ Persistent()
 ; ============================================================
 HOTKEY_MANUAL    := "^!m"   ; Ctrl+Alt+M  -> Manually send clipboard as incoming.json
 HOTKEY_TRIGGER   := "^!s"   ; Ctrl+Alt+S  -> Enter capture / Resume
-HOTKEY_CALIBRATE := "^!c"   ; Ctrl+Alt+C  -> 2-step calibrator (chat input + idle Stop/Send pixel)
+HOTKEY_CALIBRATE := "^!c"   ; Ctrl+Alt+C  -> Dynamic calibrator (chat input + idle Stop/Send + click_point steps)
 HOTKEY_RESTART   := "^!r"   ; Ctrl+Alt+R  -> Safety restart (signals Python + reloads AHK)
 HOTKEY_QUIT      := "^!q"   ; Ctrl+Alt+Q  -> Safety quit (signals Python + exits AHK)
 
@@ -73,14 +73,15 @@ HOTKEY_QUIT      := "^!q"   ; Ctrl+Alt+Q  -> Safety quit (signals Python + exits
 ; ============================================================
 BASE_DIR := ""
 SplitPath(A_ScriptDir, , &BASE_DIR)
-SETTINGS_PATH := BASE_DIR . "\config\settings.json"
-PROFILES_DIR  := BASE_DIR . "\ahk\profiles"
-CAL_PATH      := BASE_DIR . "\state\ahk_calibration.json"
-IPC_DIR       := BASE_DIR . "\ipc"
-OUTGOING_PATH := IPC_DIR . "\outgoing.txt"
-INCOMING_PATH := IPC_DIR . "\incoming.json"
-STATUS_PATH   := IPC_DIR . "\status.json"
-EVENT_PATH    := IPC_DIR . "\ahk_event.json"
+SETTINGS_PATH       := BASE_DIR . "\config\settings.json"
+PROFILES_DIR        := BASE_DIR . "\ahk\profiles"
+CAL_PATH            := BASE_DIR . "\state\ahk_calibration.json"
+RUNTIME_CONFIG_PATH := BASE_DIR . "\state\ahk_runtime.json"
+IPC_DIR             := BASE_DIR . "\ipc"
+OUTGOING_PATH       := IPC_DIR . "\outgoing.txt"
+INCOMING_PATH       := IPC_DIR . "\incoming.json"
+STATUS_PATH         := IPC_DIR . "\status.json"
+EVENT_PATH          := IPC_DIR . "\ahk_event.json"
 
 CoordMode("Mouse", "Client")
 CoordMode("Pixel", "Client")
@@ -94,6 +95,14 @@ global gBusy := false
 global gCalStep := 0
 global gCalData := Map()
 global gActiveProfile := ""
+global gActiveModelId := ""
+global gCalReadPath := ""
+global gCalWritePath := ""
+global gCopySteps := []
+global gCalSteps := []
+global gStepCoords := Map()
+global gFocusInputBeforeCopy := true
+global gCopyStepsSummary := ""
 global gProfileError := ""
 global gHealth := "uncalibrated"
 global gHealthDetail := ""
@@ -154,7 +163,7 @@ OnTriggerHotkey(*) {
 }
 
 OnCalibrateHotkey(*) {
-    global gCalStep, gCalData, gCfg, CAL_PATH
+    global gCalStep, gCalData, gCfg, gCalSteps, gCalWritePath, gCalReadPath, CAL_PATH
     MouseGetPos(, , &hoverHwnd)
     if (!hoverHwnd) {
         ShowTip("No window detected under mouse cursor.", 2500)
@@ -170,13 +179,29 @@ OnCalibrateHotkey(*) {
     }
     MouseGetPos(&cx, &cy)
 
-    copyMode := gCfg["copy_mode"]
-    totalSteps := 2
+    totalSteps := 2 + gCalSteps.Length
     windowChanged := (gCalStep > 0 && gCalData.Has("chat_hwnd") && Integer(hoverHwnd) != Integer(gCalData["chat_hwnd"]))
 
     if (gCalStep = 0 || windowChanged) {
         winTitle := WinGetTitle("ahk_id " . hoverHwnd)
+        targetPath := (gCalWritePath != "") ? gCalWritePath : CAL_PATH
+        seedPath := FileExist(targetPath) ? targetPath : gCalReadPath
         gCalData := Map()
+        if (seedPath != "" && FileExist(seedPath)) {
+            try {
+                existing := JsonParse(FileRead(seedPath, "UTF-8"))
+                if (existing is Map) {
+                    for k, v in existing {
+                        if (k = "step_coords")
+                            continue
+                        gCalData[k] := v
+                    }
+                }
+            } catch {
+                ; Start fresh if existing calibration JSON is unreadable
+            }
+        }
+        gCalData["step_coords"] := Map()
         gCalData["chat_hwnd"] := Integer(hoverHwnd)
         gCalData["chat_window_title_hint"] := winTitle
         gCalData["chat_input_x"] := Integer(cx)
@@ -186,36 +211,84 @@ OnCalibrateHotkey(*) {
         ShowTip(
             prefix
             . "Step 1/" . totalSteps . " saved (Chat Input: " . cx . "," . cy . " | hwnd " . hoverHwnd . ").`n"
-            . "Make sure the model is IDLE, hover over the Stop/Send pixel, and press Ctrl+Alt+C.",
+            . "Step 2/" . totalSteps . ": Ensure model is IDLE, hover over the Stop/Send pixel, and press Ctrl+Alt+C.",
             6500
         )
         return
     }
 
-    col := PixelGetColor(cx, cy)
-    gCalData["stop_btn_x"] := Integer(cx)
-    gCalData["stop_btn_y"] := Integer(cy)
-    gCalData["stop_btn_idle_color"] := col
-    ; Preserve any manually configured copy_btn_x/y from settings/profile
-    gCalData["copy_btn_x"] := Integer(gCfg.Get("copy_btn_x", 0))
-    gCalData["copy_btn_y"] := Integer(gCfg.Get("copy_btn_y", 0))
+    if (gCalStep = 1) {
+        col := PixelGetColor(cx, cy)
+        gCalData["stop_btn_x"] := Integer(cx)
+        gCalData["stop_btn_y"] := Integer(cy)
+        gCalData["stop_btn_idle_color"] := col
+        if !gCalData.Has("copy_btn_x")
+            gCalData["copy_btn_x"] := Integer(gCfg.Get("copy_btn_x", 0))
+        if !gCalData.Has("copy_btn_y")
+            gCalData["copy_btn_y"] := Integer(gCfg.Get("copy_btn_y", 0))
+        if (gCalSteps.Length = 0) {
+            gCalStep := 0
+            FinishCalibration(totalSteps)
+            return
+        }
+        gCalStep := 2
+        nextStep := gCalSteps[1]
+        ShowTip(
+            "Step 2/" . totalSteps . " saved (Stop/Send: " . cx . "," . cy . " | " . col . ").`n"
+            . "Step 3/" . totalSteps . ": Hover over `"" . nextStep["label"] . "`" and press Ctrl+Alt+C",
+            7000
+        )
+        return
+    }
+
+    idx := gCalStep - 1
+    if (idx < 1 || idx > gCalSteps.Length) {
+        gCalStep := 0
+        ShowTip("Calibration step state reset. Press Ctrl+Alt+C to start at Step 1.", 4000)
+        return
+    }
+    curStep := gCalSteps[idx]
+    sid := curStep["id"]
+    slbl := curStep["label"]
+    if (!gCalData.Has("step_coords") || !(gCalData["step_coords"] is Map))
+        gCalData["step_coords"] := Map()
+    gCalData["step_coords"][sid] := Map("x", Integer(cx), "y", Integer(cy))
+    if (sid = "copy_button") {
+        gCalData["copy_btn_x"] := Integer(cx)
+        gCalData["copy_btn_y"] := Integer(cy)
+    }
+    stepNum := idx + 2
+    if (idx < gCalSteps.Length) {
+        gCalStep += 1
+        nextStep := gCalSteps[idx + 1]
+        nextNum := gCalStep + 1
+        ShowTip(
+            "Step " . stepNum . "/" . totalSteps . " saved (" . slbl . ": " . cx . "," . cy . ").`n"
+            . "Step " . nextNum . "/" . totalSteps . ": Hover over `"" . nextStep["label"] . "`" and press Ctrl+Alt+C",
+            7000
+        )
+        return
+    }
     gCalStep := 0
-    FinishCalibration(totalSteps, copyMode)
+    FinishCalibration(totalSteps)
 }
 
-FinishCalibration(totalSteps, copyMode) {
-    global gCalData, CAL_PATH, gConsecFailures, gHealth, gHealthDetail
-    SaveCalibration(CAL_PATH, gCalData)
+FinishCalibration(totalSteps) {
+    global gCalData, gCalWritePath, CAL_PATH, gConsecFailures, gHealth, gHealthDetail, gActiveModelId, gCopyStepsSummary
+    targetPath := (gCalWritePath != "") ? gCalWritePath : CAL_PATH
+    SaveCalibration(targetPath, gCalData)
     gConsecFailures := 0
     LoadConfig()
     RefreshHealth(true)
-    fullTitle := gCalData["chat_window_title_hint"]
+    fullTitle := gCalData.Get("chat_window_title_hint", "")
     shortTitle := (StrLen(fullTitle) > 55) ? SubStr(fullTitle, 1, 52) . "..." : fullTitle
+    relPath := DisplayRelPath(targetPath)
+    modelLabel := (gActiveModelId != "") ? gActiveModelId : "defaults"
     detailLine := (gHealth != "ready" && gHealthDetail != "") ? ("`nStatus [" . gHealth . "]: " . gHealthDetail) : ("`nHealth: " . gHealth)
     ShowTip(
-        "Calibration COMPLETE (" . totalSteps . "/" . totalSteps . ", " . copyMode . " copy)!`n"
+        "Calibration COMPLETE (" . totalSteps . "/" . totalSteps . " | model: " . modelLabel . ")!`n"
         . "Locked to: " . shortTitle . " (hwnd " . gCalData["chat_hwnd"] . ")`n"
-        . "Saved to state\ahk_calibration.json" . detailLine,
+        . "Saved to " . relPath . detailLine,
         5500
     )
 }
@@ -278,16 +351,18 @@ WriteSimpleEvent(eventName) {
 }
 
 ShowStartupTip() {
-    global gCfg, HOTKEY_TRIGGER, HOTKEY_MANUAL, gActiveProfile, gHealth, gHealthDetail
-    copyMode := gCfg["copy_mode"]
-    stepsLabel := "2-step"
-    profileLabel := (gActiveProfile != "") ? gActiveProfile : "defaults"
+    global gCfg, HOTKEY_TRIGGER, HOTKEY_MANUAL, gActiveModelId, gActiveProfile, gCalSteps, gCalWritePath, CAL_PATH, gHealth, gHealthDetail
+    totalSteps := 2 + gCalSteps.Length
+    stepsLabel := totalSteps . "-step"
+    modelLabel := (gActiveModelId != "") ? gActiveModelId : ((gActiveProfile != "") ? gActiveProfile : "defaults")
     targetLabel := gCfg["chat_hwnd"] ? ("hwnd " . gCfg["chat_hwnd"]) : "uncalibrated"
+    calLabel := DisplayRelPath((gCalWritePath != "") ? gCalWritePath : CAL_PATH)
     detailLine := (gHealthDetail != "") ? ("`n" . gHealthDetail) : ""
     ShowTip(
-        "Agent bridge [" . gHealth . "] | profile: " . profileLabel . " (" . copyMode . " copy | " . targetLabel . ")" . detailLine . "`n"
+        "Agent bridge [" . gHealth . "] | model: " . modelLabel . " (" . stepsLabel . " | " . targetLabel . ")" . detailLine . "`n"
+        . "Cal file: " . calLabel . "`n"
         . "Calibrate (" . stepsLabel . "): Ctrl+Alt+C | Trigger: " . HOTKEY_TRIGGER . " | Manual: " . HOTKEY_MANUAL,
-        5000
+        5500
     )
 }
 
@@ -296,6 +371,7 @@ ShowStartupTip() {
 ; ============================================================
 PollStatus() {
     global gBusy, gLastCmdId, gLastState, gLastTurn, gCfg, gLastHealthCheck, STATUS_PATH
+    global gCalStep, gCalData, gConsecFailures, gActiveModelId, gCopyStepsSummary
     if (gBusy)
         return
     if (A_TickCount - gLastHealthCheck >= 2000) {
@@ -341,6 +417,31 @@ PollStatus() {
         ExitApp()
     }
 
+    if (cmd = "reload_config") {
+        gCalStep := 0
+        gCalData := Map()
+        gConsecFailures := 0
+        LoadConfig()
+        SetTimer(PollStatus, gCfg["poll_interval_ms"])
+        RefreshHealth(true)
+        modelLabel := (gActiveModelId != "") ? gActiveModelId : "defaults"
+        ShowTip("Config reloaded (model: " . modelLabel . " | " . gCopyStepsSummary . ")", 3500)
+        return
+    }
+
+    if (cmd = "test_copy") {
+        gBusy := true
+        SetTimer(PollStatus, 0)
+        try {
+            HandleTestCopy(cmdId, st.Get("state", gLastState), Integer(st.Get("turn", gLastTurn)))
+        } finally {
+            gBusy := false
+            gLastHealthCheck := A_TickCount
+            SetTimer(PollStatus, gCfg["poll_interval_ms"])
+        }
+        return
+    }
+
     if (cmd = "send_and_capture") {
         gBusy := true
         SetTimer(PollStatus, 0)
@@ -357,6 +458,81 @@ PollStatus() {
 ; ============================================================
 ; SEND OUTGOING.TXT & CAPTURE INCOMING.JSON
 ; ============================================================
+HandleTestCopy(cmdId, stateName, turnNum) {
+    global gCfg, gCancelCapture, gProfileError, gCopyStepsSummary
+    gCancelCapture := false
+    if (gProfileError != "") {
+        WriteTestCopyStatus(cmdId, stateName, turnNum, false, 0, "", gProfileError)
+        ShowTip("test_copy failed: " . gProfileError, 5000)
+        return
+    }
+    calErr := ""
+    if !CheckCalibrationReady(&calErr) {
+        WriteTestCopyStatus(cmdId, stateName, turnNum, false, 0, "", calErr)
+        ShowTip("test_copy failed: " . calErr, 5000)
+        return
+    }
+    targetHwnd := ResolveChatHwnd()
+    if (!targetHwnd) {
+        hint := gCfg["chat_window_title_hint"]
+        missMsg := "Chat window not found" . (hint != "" ? " (hint: " . hint . ")" : "") . ". Open it or re-calibrate with Ctrl+Alt+C."
+        WriteTestCopyStatus(cmdId, stateName, turnNum, false, 0, "", missMsg)
+        ShowTip("test_copy failed: " . missMsg, 5000)
+        return
+    }
+    oldClip := ClipboardAll()
+    try {
+        if !ActivateChatWindow(targetHwnd) {
+            errTxt := gCancelCapture ? "Cancelled." : "Failed to focus chat window."
+            WriteTestCopyStatus(cmdId, stateName, turnNum, false, 0, "", errTxt)
+            ShowTip("test_copy failed: " . errTxt, 5000)
+            return
+        }
+        copiedText := ""
+        lastStepErr := ""
+        retries := Max(1, Integer(gCfg.Get("copy_retries", 3)))
+        Loop retries {
+            if (gCancelCapture) {
+                lastStepErr := "Cancelled."
+                break
+            }
+            A_Clipboard := ""
+            stepErr := ""
+            if !TriggerCopyAction(&stepErr) {
+                lastStepErr := stepErr
+                break
+            }
+            if (gCancelCapture) {
+                lastStepErr := "Cancelled."
+                break
+            }
+            if (ClipWait(gCfg["clip_wait_sec"])) {
+                candidate := StripBom(A_Clipboard)
+                if (Trim(candidate) != "") {
+                    copiedText := candidate
+                    break
+                }
+            }
+            SleepCancelable(300)
+        }
+        if (Trim(copiedText) = "") {
+            failMsg := (lastStepErr != "")
+                ? lastStepErr
+                : ("Copy steps (" . gCopyStepsSummary . ") did not populate clipboard.")
+            WriteTestCopyStatus(cmdId, stateName, turnNum, false, 0, "", failMsg)
+            ShowTip("test_copy FAILED: " . failMsg, 5500)
+            return
+        }
+        preview := SubStr(copiedText, 1, 400)
+        charCount := StrLen(copiedText)
+        WriteTestCopyStatus(cmdId, stateName, turnNum, true, charCount, preview, "")
+        ShowTip("test_copy OK (" . charCount . " chars | " . gCopyStepsSummary . ")", 4500)
+    } finally {
+        if (!gCancelCapture)
+            A_Clipboard := oldClip
+    }
+}
+
 HandleSendAndCapture(cmdId, stateName, turnNum) {
     global gCfg, gCancelCapture, OUTGOING_PATH, INCOMING_PATH, gHealth, gHealthDetail, gConsecFailures, gProfileError
     gCancelCapture := false
@@ -365,12 +541,9 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
         FailCapture(stateName, turnNum, cmdId, gProfileError, "needs_attention")
         return
     }
-    if (gCfg["chat_input_x"] = 0 && gCfg["chat_input_y"] = 0) {
-        FailCapture(stateName, turnNum, cmdId, "Not calibrated. Run Ctrl+Alt+C first.", "uncalibrated")
-        return
-    }
-    if (gCfg["copy_mode"] = "click" && gCfg["copy_btn_x"] = 0 && gCfg["copy_btn_y"] = 0) {
-        FailCapture(stateName, turnNum, cmdId, "Copy button coordinates not set for click mode in config\settings.json.", "uncalibrated")
+    calErr := ""
+    if !CheckCalibrationReady(&calErr) {
+        FailCapture(stateName, turnNum, cmdId, calErr, "uncalibrated")
         return
     }
     if !FileExist(OUTGOING_PATH) {
@@ -462,12 +635,17 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
             return
 
         copiedText := ""
-        retries := gCfg["copy_retries"]
+        lastStepErr := ""
+        retries := Max(1, Integer(gCfg.Get("copy_retries", 3)))
         Loop retries {
             if (gCancelCapture)
                 return
             A_Clipboard := ""
-            TriggerCopyAction()
+            stepErr := ""
+            if !TriggerCopyAction(&stepErr) {
+                lastStepErr := stepErr
+                break
+            }
             if (gCancelCapture)
                 return
             if (ClipWait(gCfg["clip_wait_sec"])) {
@@ -477,16 +655,15 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
                     break
                 }
             }
-            Sleep(300)
+            SleepCancelable(300)
         }
         if (gCancelCapture)
             return
 
         if (Trim(copiedText) = "") {
-            if (gCfg["copy_mode"] = "keyboard")
-                failMsg := "Keyboard copy (Shift+" . gCfg["copy_focus_key"] . " x" . gCfg["copy_focus_steps"] . " -> " . gCfg["copy_activate_key"] . ") did not populate clipboard."
-            else
-                failMsg := "Copy button did not populate clipboard."
+            failMsg := (lastStepErr != "")
+                ? lastStepErr
+                : ("Copy steps (" . gCopyStepsSummary . ") did not populate clipboard.")
             FailCapture(stateName, turnNum, cmdId, failMsg)
             return
         }
@@ -538,57 +715,186 @@ ActivateChatWindow(hwnd) {
     return true
 }
 
-TriggerCopyAction() {
-    global gCfg, gCancelCapture
-    if (gCancelCapture)
-        return
-
-    if (gCfg["copy_mode"] != "keyboard") {
-        Click(gCfg["copy_btn_x"], gCfg["copy_btn_y"])
-        return
+SleepCancelable(ms) {
+    global gCancelCapture
+    remaining := Max(0, Integer(ms))
+    while (remaining > 0) {
+        if (gCancelCapture)
+            return false
+        chunk := Min(50, remaining)
+        Sleep(chunk)
+        remaining -= chunk
     }
+    return !gCancelCapture
+}
 
-    ax := Integer(gCfg["chat_input_x"])
-    ay := Integer(gCfg["chat_input_y"])
-
-    focusKey := Trim(StrReplace(StrReplace(String(gCfg["copy_focus_key"]), "{", ""), "}", ""))
-    if (focusKey = "")
-        focusKey := "Tab"
-
-    activateKey := Trim(StrReplace(StrReplace(String(gCfg["copy_activate_key"]), "{", ""), "}", ""))
-    if (activateKey = "")
-        activateKey := "Enter"
-
-    steps := Max(1, Integer(gCfg["copy_focus_steps"]))
-    stepDelay := Max(0, Integer(gCfg["copy_focus_step_delay_ms"]))
-    activateDelay := Max(0, Integer(gCfg["copy_activate_delay_ms"]))
-
-    Click(ax, ay)
-    Sleep(gCfg["click_settle_ms"])
-    if (gCancelCapture)
-        return
-
-    SetKeyDelay(0, 40)
-    SendEvent("{Shift down}")
-    try {
-        Loop steps {
-            if (gCancelCapture)
-                return
-            Sleep(stepDelay)
-            if (gCancelCapture)
-                return
-            SendEvent("{Blind}{" . focusKey . "}")
+LookupClickPoint(stepId, &outX, &outY) {
+    global gStepCoords, gCfg, gCalSteps
+    outX := 0
+    outY := 0
+    if (gStepCoords is Map && gStepCoords.Has(stepId)) {
+        pt := gStepCoords[stepId]
+        if (pt is Map) {
+            px := Integer(pt.Get("x", 0))
+            py := Integer(pt.Get("y", 0))
+            if (px != 0 || py != 0) {
+                outX := px
+                outY := py
+                return true
+            }
         }
-    } finally {
-        SendEvent("{Shift up}")
+    }
+    if (stepId = "copy_button" && gCalSteps.Length <= 1) {
+        px := Integer(gCfg.Get("copy_btn_x", 0))
+        py := Integer(gCfg.Get("copy_btn_y", 0))
+        if (px != 0 || py != 0) {
+            outX := px
+            outY := py
+            return true
+        }
+    }
+    return false
+}
+
+BuildSendString(step, &errMsg) {
+    errMsg := ""
+    stype := StrLower(Trim(String(step.Get("type", ""))))
+    seen := Map()
+    if (step.Has("modifiers") && step["modifiers"] is Array) {
+        for _, m in step["modifiers"] {
+            cleanMod := StrLower(Trim(String(m)))
+            if (cleanMod = "ctrl" || cleanMod = "shift" || cleanMod = "alt") {
+                seen[cleanMod] := true
+            } else {
+                errMsg := "Invalid modifier '" . String(m) . "' in copy step."
+                return ""
+            }
+        }
+    }
+    prefix := ""
+    if seen.Has("ctrl")
+        prefix .= "^"
+    if seen.Has("shift")
+        prefix .= "+"
+    if seen.Has("alt")
+        prefix .= "!"
+
+    rawKey := String(step.Get("key", ""))
+    if (stype = "key_repeat") {
+        lk := StrLower(Trim(rawKey))
+        switch lk {
+            case "tab": return prefix . "{Tab}"
+            case "up": return prefix . "{Up}"
+            case "down": return prefix . "{Down}"
+            case "left": return prefix . "{Left}"
+            case "right": return prefix . "{Right}"
+            default:
+                errMsg := "Invalid key_repeat key '" . rawKey . "'."
+                return ""
+        }
     }
 
-    if (gCancelCapture)
-        return
-    Sleep(activateDelay)
-    if (gCancelCapture)
-        return
-    SendEvent("{" . activateKey . "}")
+    if (StrLen(rawKey) = 1) {
+        code := Ord(rawKey)
+        if (code >= 65 && code <= 90) {
+            errMsg := "Uppercase hotkey key '" . rawKey . "' rejected; use lowercase with 'shift'."
+            return ""
+        }
+        if (code >= 97 && code <= 122)
+            return prefix . rawKey
+        errMsg := "Invalid single-character hotkey key '" . rawKey . "'."
+        return ""
+    }
+    lk := StrLower(Trim(rawKey))
+    switch lk {
+        case "enter": return prefix . "{Enter}"
+        case "space": return prefix . "{Space}"
+        case "escape": return prefix . "{Escape}"
+        case "tab": return prefix . "{Tab}"
+        default:
+            errMsg := "Invalid hotkey key '" . rawKey . "'."
+            return ""
+    }
+}
+
+TriggerCopyAction(&errMsg := "") {
+    global gCfg, gCancelCapture, gCopySteps, gFocusInputBeforeCopy
+    errMsg := ""
+    if (gCancelCapture) {
+        errMsg := "Cancelled."
+        return false
+    }
+    if !(gCopySteps is Array) || gCopySteps.Length = 0 {
+        errMsg := "No copy_steps configured for active model."
+        return false
+    }
+
+    if (gFocusInputBeforeCopy) {
+        Click(Integer(gCfg["chat_input_x"]), Integer(gCfg["chat_input_y"]))
+        if !SleepCancelable(Integer(gCfg.Get("click_settle_ms", 120))) {
+            errMsg := "Cancelled."
+            return false
+        }
+    }
+
+    for _, step in gCopySteps {
+        if (gCancelCapture) {
+            errMsg := "Cancelled."
+            return false
+        }
+        if !(step is Map) {
+            errMsg := "Invalid copy_steps entry (expected object)."
+            return false
+        }
+        stype := StrLower(Trim(String(step.Get("type", ""))))
+        switch stype {
+            case "click_point":
+                sid := Trim(String(step.Get("id", "")))
+                slbl := Trim(String(step.Get("label", sid)))
+                px := 0, py := 0
+                if !LookupClickPoint(sid, &px, &py) {
+                    errMsg := "Missing coordinates for click_point '" . slbl . "' (" . sid . "). Run Ctrl+Alt+C."
+                    return false
+                }
+                Click(px, py)
+                if !SleepCancelable(Integer(gCfg.Get("click_settle_ms", 120))) {
+                    errMsg := "Cancelled."
+                    return false
+                }
+            case "wait":
+                ms := Max(0, Min(30000, Integer(step.Get("duration_ms", 0))))
+                if !SleepCancelable(ms) {
+                    errMsg := "Cancelled."
+                    return false
+                }
+            case "key_repeat":
+                sendStr := BuildSendString(step, &errMsg)
+                if (sendStr = "")
+                    return false
+                cnt := Max(1, Min(50, Integer(step.Get("count", 1))))
+                stepDelay := Max(0, Min(2000, Integer(step.Get("step_delay_ms", 120))))
+                Loop cnt {
+                    if (gCancelCapture) {
+                        errMsg := "Cancelled."
+                        return false
+                    }
+                    Send(sendStr)
+                    if (stepDelay > 0 && !SleepCancelable(stepDelay)) {
+                        errMsg := "Cancelled."
+                        return false
+                    }
+                }
+            case "hotkey":
+                sendStr := BuildSendString(step, &errMsg)
+                if (sendStr = "")
+                    return false
+                Send(sendStr)
+            default:
+                errMsg := "Unsupported copy step type: " . stype
+                return false
+        }
+    }
+    return true
 }
 
 WaitForGenerationDone(hwnd) {
@@ -675,15 +981,13 @@ RefreshHealth(forceWrite := false) {
     newHealth := "ready"
     newDetail := ""
 
+    calErr := ""
     if (gProfileError != "") {
         newHealth := "needs_attention"
         newDetail := gProfileError
-    } else if (gCfg["chat_input_x"] = 0 && gCfg["chat_input_y"] = 0) {
+    } else if !CheckCalibrationReady(&calErr) {
         newHealth := "uncalibrated"
-        newDetail := "Chat input not calibrated. Press Ctrl+Alt+C over the target chat window."
-    } else if (gCfg["copy_mode"] = "click" && gCfg["copy_btn_x"] = 0 && gCfg["copy_btn_y"] = 0) {
-        newHealth := "uncalibrated"
-        newDetail := "Copy button coordinates not set for click mode in config\settings.json."
+        newDetail := calErr
     } else if (!ResolveChatHwnd()) {
         newHealth := "window_missing"
         hint := gCfg["chat_window_title_hint"]
@@ -734,6 +1038,33 @@ FailCapture(stateName, turnNum, cmdId, msg, forcedHealth := "") {
     WriteAhkStatus(stateName, turnNum, "capture_failed", cmdId, msg, gHealth, gHealthDetail)
 }
 
+CheckCalibrationReady(&reason) {
+    global gCfg, gCalSteps
+    reason := ""
+    if (Integer(gCfg.Get("chat_input_x", 0)) = 0 && Integer(gCfg.Get("chat_input_y", 0)) = 0) {
+        reason := "Chat input not calibrated. Press Ctrl+Alt+C over the target chat window."
+        return false
+    }
+    if (Integer(gCfg.Get("stop_btn_x", 0)) = 0 && Integer(gCfg.Get("stop_btn_y", 0)) = 0) {
+        reason := "Stop/Send pixel not calibrated. Press Ctrl+Alt+C over the target chat window."
+        return false
+    }
+    missing := ""
+    for _, cp in gCalSteps {
+        sid := cp["id"]
+        slbl := cp["label"]
+        px := 0, py := 0
+        if !LookupClickPoint(sid, &px, &py) {
+            missing .= (missing != "" ? ", " : "") . slbl
+        }
+    }
+    if (missing != "") {
+        reason := "Incomplete calibration (missing: " . missing . "). Press Ctrl+Alt+C over the target chat window."
+        return false
+    }
+    return true
+}
+
 WriteAhkStatus(stateName, turnNum, cmd, cmdId, msg, health := "", healthDetail := "") {
     global STATUS_PATH, gHealth, gHealthDetail, gConsecFailures
     useHealth := (health != "") ? health : gHealth
@@ -748,6 +1079,33 @@ WriteAhkStatus(stateName, turnNum, cmd, cmdId, msg, health := "", healthDetail :
         . '"health_detail":"' . JsonEscape(useDetail) . '",'
         . '"consecutive_failures":' . Integer(gConsecFailures) . ','
         . '"updated_at":"' . FormatTime(, "yyyy-MM-ddTHH:mm:ss") . '",'
+        . '"source":"ahk"'
+        . '}'
+    AtomicWriteUtf8Raw(STATUS_PATH, json)
+}
+
+WriteTestCopyStatus(cmdId, stateName, turnNum, ok, charCount, preview, errMsg) {
+    global STATUS_PATH, gHealth, gHealthDetail, gConsecFailures
+    ts := FormatTime(, "yyyy-MM-ddTHH:mm:ss")
+    msg := ok ? ("test_copy succeeded (" . Integer(charCount) . " chars).") : ("test_copy failed: " . errMsg)
+    okJson := ok ? "true" : "false"
+    json := '{'
+        . '"state":"' . JsonEscape(stateName) . '",'
+        . '"turn":' . Integer(turnNum) . ','
+        . '"command":"test_copy_result",'
+        . '"command_id":' . Integer(cmdId) . ','
+        . '"message":"' . JsonEscape(msg) . '",'
+        . '"health":"' . JsonEscape(gHealth) . '",'
+        . '"health_detail":"' . JsonEscape(gHealthDetail) . '",'
+        . '"consecutive_failures":' . Integer(gConsecFailures) . ','
+        . '"test_copy_result":{'
+        . '"ok":' . okJson . ','
+        . '"char_count":' . Integer(charCount) . ','
+        . '"preview":"' . JsonEscape(SubStr(preview, 1, 400)) . '",'
+        . '"error":"' . JsonEscape(errMsg) . '",'
+        . '"timestamp":"' . ts . '"'
+        . '},'
+        . '"updated_at":"' . ts . '",'
         . '"source":"ahk"'
         . '}'
     AtomicWriteUtf8Raw(STATUS_PATH, json)
@@ -780,7 +1138,7 @@ ApplyProfile(rawName) {
             return false
         }
         for k, v in prof {
-            if (k = "name" || k = "description" || k = "browser" || k = "site" || k = "notes")
+            if (k = "name" || k = "description" || k = "browser" || k = "site" || k = "notes" || k = "display_name" || k = "model_id" || k = "is_builtin" || k = "has_user_override" || k = "alias_of" || k = "source_path")
                 continue
             gCfg[k] := v
         }
@@ -793,10 +1151,118 @@ ApplyProfile(rawName) {
     }
 }
 
+BooleanVal(v) {
+    if (v is Integer)
+        return (v != 0)
+    if (v is String) {
+        s := StrLower(Trim(v))
+        if (s = "false" || s = "0" || s = "no" || s = "")
+            return false
+        return true
+    }
+    return !!v
+}
+
+DisplayRelPath(fullPath) {
+    global BASE_DIR
+    if (BASE_DIR != "" && InStr(StrLower(fullPath), StrLower(BASE_DIR) . "\") = 1)
+        return SubStr(fullPath, StrLen(BASE_DIR) + 2)
+    return fullPath
+}
+
+ExtractClickPoints(steps) {
+    out := []
+    if !(steps is Array)
+        return out
+    for _, step in steps {
+        if !(step is Map)
+            continue
+        if (StrLower(Trim(String(step.Get("type", "")))) = "click_point") {
+            sid := Trim(String(step.Get("id", "")))
+            lbl := Trim(String(step.Get("label", sid)))
+            if (lbl = "")
+                lbl := sid
+            if (sid != "")
+                out.Push(Map("id", sid, "label", lbl))
+        }
+    }
+    return out
+}
+
+BuildLegacyCopySteps(cfg) {
+    mode := StrLower(Trim(String(cfg.Get("copy_mode", "keyboard"))))
+    if (mode = "click") {
+        return [Map("type", "click_point", "id", "copy_button", "label", "Copy button")]
+    }
+    focusKey := Trim(StrReplace(StrReplace(String(cfg.Get("copy_focus_key", "Tab")), "{", ""), "}", ""))
+    if (focusKey = "")
+        focusKey := "Tab"
+    actKey := Trim(StrReplace(StrReplace(String(cfg.Get("copy_activate_key", "Enter")), "{", ""), "}", ""))
+    if (actKey = "")
+        actKey := "Enter"
+    steps := Max(1, Min(50, Integer(cfg.Get("copy_focus_steps", 3))))
+    delayMs := Max(0, Min(2000, Integer(cfg.Get("copy_focus_step_delay_ms", 120))))
+    return [
+        Map("type", "key_repeat", "modifiers", ["shift"], "key", focusKey, "count", steps, "step_delay_ms", delayMs),
+        Map("type", "hotkey", "modifiers", [], "key", actKey)
+    ]
+}
+
+FormatCopyStepsSummary(steps) {
+    if !(steps is Array) || steps.Length = 0
+        return "(none)"
+    out := ""
+    for _, step in steps {
+        if !(step is Map)
+            continue
+        stype := StrLower(Trim(String(step.Get("type", ""))))
+        part := ""
+        switch stype {
+            case "click_point":
+                lbl := String(step.Get("label", step.Get("id", "point")))
+                part := "Click '" . lbl . "'"
+            case "wait":
+                part := "Wait " . Integer(step.Get("duration_ms", 0)) . "ms"
+            case "key_repeat", "hotkey":
+                mods := ""
+                if (step.Has("modifiers") && step["modifiers"] is Array) {
+                    seen := Map()
+                    for _, m in step["modifiers"] {
+                        seen[StrLower(Trim(String(m)))] := true
+                    }
+                    if seen.Has("ctrl")
+                        mods .= "Ctrl+"
+                    if seen.Has("shift")
+                        mods .= "Shift+"
+                    if seen.Has("alt")
+                        mods .= "Alt+"
+                }
+                k := String(step.Get("key", ""))
+                if (StrLen(k) = 1)
+                    k := StrUpper(k)
+                part := mods . k
+                if (stype = "key_repeat")
+                    part .= " x" . Integer(step.Get("count", 1))
+        }
+        if (part != "")
+            out .= (out != "" ? " -> " : "") . part
+    }
+    return (out != "") ? out : "(none)"
+}
+
 LoadConfig() {
-    global gCfg, SETTINGS_PATH, CAL_PATH, gActiveProfile, gProfileError
+    global gCfg, SETTINGS_PATH, CAL_PATH, RUNTIME_CONFIG_PATH, gActiveProfile, gActiveModelId, gProfileError
+    global gCalReadPath, gCalWritePath, gCopySteps, gCalSteps, gStepCoords, gFocusInputBeforeCopy, gCopyStepsSummary
     gActiveProfile := ""
+    gActiveModelId := ""
     gProfileError := ""
+    gCalReadPath := CAL_PATH
+    gCalWritePath := CAL_PATH
+    gCopySteps := []
+    gCalSteps := []
+    gStepCoords := Map()
+    gFocusInputBeforeCopy := true
+    gCopyStepsSummary := ""
     gCfg := Map(
         "poll_interval_ms", 250,
         "keyword_regex", "",
@@ -825,75 +1291,169 @@ LoadConfig() {
         "copy_retries", 3,
         "clip_wait_sec", 3.0,
         "send_method", "enter",
+        "focus_input_before_copy", true,
         "paste_settle_ms", 150,
         "click_settle_ms", 120,
         "needs_attention_failures", 2
     )
 
-    root := ""
-    if FileExist(SETTINGS_PATH) {
+    loadedFromRuntime := false
+    if FileExist(RUNTIME_CONFIG_PATH) {
         try {
-            root := JsonParse(FileRead(SETTINGS_PATH, "UTF-8"))
+            rt := JsonParse(FileRead(RUNTIME_CONFIG_PATH, "UTF-8"))
+            if (rt is Map) {
+                loadedFromRuntime := true
+                if rt.Has("model_id") {
+                    gActiveModelId := Trim(String(rt["model_id"]))
+                    gActiveProfile := gActiveModelId
+                }
+                if rt.Has("calibration_read_path") && Trim(String(rt["calibration_read_path"])) != ""
+                    gCalReadPath := Trim(String(rt["calibration_read_path"]))
+                if rt.Has("calibration_write_path") && Trim(String(rt["calibration_write_path"])) != ""
+                    gCalWritePath := Trim(String(rt["calibration_write_path"]))
+                if rt.Has("focus_input_before_copy")
+                    gFocusInputBeforeCopy := BooleanVal(rt["focus_input_before_copy"])
+                if rt.Has("copy_steps") && rt["copy_steps"] is Array
+                    gCopySteps := rt["copy_steps"]
+                if rt.Has("copy_steps_summary")
+                    gCopyStepsSummary := Trim(String(rt["copy_steps_summary"]))
+                if rt.Has("ahk") && rt["ahk"] is Map {
+                    for k, v in rt["ahk"]
+                        gCfg[k] := v
+                }
+                if (rt.Has("warnings") && rt["warnings"] is Array && rt["warnings"].Length > 0) {
+                    gProfileError := String(rt["warnings"][1])
+                }
+            }
         } catch as err {
-            gProfileError := "settings.json parse error: " . err.Message
-            ShowTip(gProfileError, 5500)
-            root := ""
+            ShowTip("ahk_runtime.json error: " . err.Message, 5000)
+            loadedFromRuntime := false
         }
     }
 
-    if (root is Map && root.Has("profile")) {
-        profName := Trim(String(root["profile"]))
-        if (profName != "")
-            ApplyProfile(profName)
+    if (!loadedFromRuntime) {
+        root := ""
+        if FileExist(SETTINGS_PATH) {
+            try {
+                root := JsonParse(FileRead(SETTINGS_PATH, "UTF-8"))
+            } catch as err {
+                gProfileError := "settings.json parse error: " . err.Message
+                ShowTip(gProfileError, 5500)
+                root := ""
+            }
+        }
+
+        if (root is Map && root.Has("profile")) {
+            profName := Trim(String(root["profile"]))
+            if (profName != "") {
+                ApplyProfile(profName)
+                gActiveModelId := gActiveProfile
+            }
+        }
+
+        if (root is Map && root.Has("enter") && root["enter"] is Map) {
+            ent := root["enter"]
+            if ent.Has("keyword_regex")
+                gCfg["keyword_regex"] := ent["keyword_regex"]
+            if ent.Has("capture_selection")
+                gCfg["capture_selection"] := ent["capture_selection"]
+        }
+        if (root is Map && root.Has("orchestrator") && root["orchestrator"] is Map) {
+            orch := root["orchestrator"]
+            if orch.Has("needs_attention_failures")
+                gCfg["needs_attention_failures"] := Max(1, Integer(orch["needs_attention_failures"]))
+        }
+        if (root is Map && root.Has("ahk") && root["ahk"] is Map) {
+            for k, v in root["ahk"]
+                gCfg[k] := v
+        }
+
+        if (gCfg.Has("copy_steps") && gCfg["copy_steps"] is Array && gCfg["copy_steps"].Length > 0)
+            gCopySteps := gCfg["copy_steps"]
+        if gCfg.Has("focus_input_before_copy")
+            gFocusInputBeforeCopy := BooleanVal(gCfg["focus_input_before_copy"])
     }
 
-    if (root is Map && root.Has("enter") && root["enter"] is Map) {
-        ent := root["enter"]
-        if ent.Has("keyword_regex")
-            gCfg["keyword_regex"] := ent["keyword_regex"]
-        if ent.Has("capture_selection")
-            gCfg["capture_selection"] := ent["capture_selection"]
-    }
-    if (root is Map && root.Has("orchestrator") && root["orchestrator"] is Map) {
-        orch := root["orchestrator"]
-        if orch.Has("needs_attention_failures")
-            gCfg["needs_attention_failures"] := Max(1, Integer(orch["needs_attention_failures"]))
-    }
-    if (root is Map && root.Has("ahk") && root["ahk"] is Map) {
-        for k, v in root["ahk"]
-            gCfg[k] := v
-    }
-
-    if FileExist(CAL_PATH) {
+    ; Overlay freshest calibration file (prefer write path if it exists so recalibration overrides stale runtime export)
+    calToRead := (gCalWritePath != "" && FileExist(gCalWritePath)) ? gCalWritePath : gCalReadPath
+    if (calToRead != "" && FileExist(calToRead)) {
         try {
-            cal := JsonParse(FileRead(CAL_PATH, "UTF-8"))
+            cal := JsonParse(FileRead(calToRead, "UTF-8"))
             if (cal is Map) {
                 for k, v in cal {
                     gCfg[k] := v
                 }
             }
         } catch as err {
-            ShowTip("ahk_calibration.json error: " . err.Message, 6000)
+            if InStr(StrLower(calToRead), "ahk_calibration.json")
+                ShowTip("ahk_calibration.json error: " . err.Message, 6000)
+            else
+                ShowTip(DisplayRelPath(calToRead) . " error: " . err.Message, 6000)
         }
     }
 
+    if (gActiveModelId = "")
+        gActiveModelId := (gActiveProfile != "") ? gActiveProfile : "gemini"
+    if !(gCopySteps is Array) || gCopySteps.Length = 0
+        gCopySteps := BuildLegacyCopySteps(gCfg)
+    gCalSteps := ExtractClickPoints(gCopySteps)
+    if (gCfg.Has("step_coords") && gCfg["step_coords"] is Map)
+        gStepCoords := gCfg["step_coords"]
+    else
+        gStepCoords := Map()
+    if (gCopyStepsSummary = "")
+        gCopyStepsSummary := FormatCopyStepsSummary(gCopySteps)
     gCfg["copy_mode"] := (StrLower(Trim(String(gCfg.Get("copy_mode", "keyboard")))) = "click") ? "click" : "keyboard"
 }
 
-SaveCalibration(path, data) {
-    json := '{'
-        . '"chat_hwnd":' . Integer(data["chat_hwnd"]) . ','
-        . '"chat_window_title_hint":"' . JsonEscape(data["chat_window_title_hint"]) . '",'
-        . '"chat_input_x":' . Integer(data["chat_input_x"]) . ','
-        . '"chat_input_y":' . Integer(data["chat_input_y"]) . ','
-        . '"stop_btn_x":' . Integer(data["stop_btn_x"]) . ','
-        . '"stop_btn_y":' . Integer(data["stop_btn_y"]) . ','
-        . '"stop_btn_idle_color":"' . JsonEscape(data["stop_btn_idle_color"]) . '",'
-        . '"copy_btn_x":' . Integer(data.Get("copy_btn_x", 0)) . ','
-        . '"copy_btn_y":' . Integer(data.Get("copy_btn_y", 0))
-        . '}'
+JsonStringify(val) {
+    if (val is Map) {
+        out := "{"
+        first := true
+        for k, v in val {
+            if (!first)
+                out .= ","
+            first := false
+            out .= '"' . JsonEscape(String(k)) . '":' . JsonStringify(v)
+        }
+        return out . "}"
+    }
+    if (val is Array) {
+        out := "["
+        first := true
+        for _, v in val {
+            if (!first)
+                out .= ","
+            first := false
+            out .= JsonStringify(v)
+        }
+        return out . "]"
+    }
+    if (val is Integer)
+        return String(val)
+    if (val is Float)
+        return String(val)
+    return '"' . JsonEscape(String(val)) . '"'
+}
 
-    AtomicWriteUtf8Raw(path, json)
+SaveCalibration(path, data) {
+    stepCoords := (data.Has("step_coords") && data["step_coords"] is Map) ? data["step_coords"] : Map()
+    payload := Map()
+    for k, v in data {
+        payload[k] := v
+    }
+    payload["chat_hwnd"] := Integer(data["chat_hwnd"])
+    payload["chat_window_title_hint"] := String(data["chat_window_title_hint"])
+    payload["chat_input_x"] := Integer(data["chat_input_x"])
+    payload["chat_input_y"] := Integer(data["chat_input_y"])
+    payload["stop_btn_x"] := Integer(data["stop_btn_x"])
+    payload["stop_btn_y"] := Integer(data["stop_btn_y"])
+    payload["stop_btn_idle_color"] := String(data["stop_btn_idle_color"])
+    payload["copy_btn_x"] := Integer(data.Get("copy_btn_x", 0))
+    payload["copy_btn_y"] := Integer(data.Get("copy_btn_y", 0))
+    payload["step_coords"] := stepCoords
+
+    AtomicWriteUtf8Raw(path, JsonStringify(payload))
 }
 
 SyncInitialCommandId() {
