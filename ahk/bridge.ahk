@@ -108,6 +108,12 @@ global gHealth := "uncalibrated"
 global gHealthDetail := ""
 global gConsecFailures := 0
 global gLastHealthCheck := 0
+global gGuiMode := false
+global gSuppressTooltips := false
+global gNoticeSeq := 0
+global gLastNoticeId := 0
+global gLastNoticeText := ""
+global gLastNoticeTs := ""
 
 LoadConfig()
 SyncInitialCommandId()
@@ -212,7 +218,8 @@ OnCalibrateHotkey(*) {
             prefix
             . "Step 1/" . totalSteps . " saved (Chat Input: " . cx . "," . cy . " | hwnd " . hoverHwnd . ").`n"
             . "Step 2/" . totalSteps . ": Ensure model is IDLE, hover over the Stop/Send pixel, and press Ctrl+Alt+C.",
-            6500
+            0,
+            true
         )
         return
     }
@@ -236,7 +243,8 @@ OnCalibrateHotkey(*) {
         ShowTip(
             "Step 2/" . totalSteps . " saved (Stop/Send: " . cx . "," . cy . " | " . col . ").`n"
             . "Step 3/" . totalSteps . ": Hover over `"" . nextStep["label"] . "`" and press Ctrl+Alt+C",
-            7000
+            0,
+            true
         )
         return
     }
@@ -265,7 +273,8 @@ OnCalibrateHotkey(*) {
         ShowTip(
             "Step " . stepNum . "/" . totalSteps . " saved (" . slbl . ": " . cx . "," . cy . ").`n"
             . "Step " . nextNum . "/" . totalSteps . ": Hover over `"" . nextStep["label"] . "`" and press Ctrl+Alt+C",
-            7000
+            0,
+            true
         )
         return
     }
@@ -907,8 +916,7 @@ WaitForGenerationDone(hwnd) {
     activeCol := gCfg["stop_btn_active_color"]
 
     if (mode = "fixed_delay" || (idleCol = "" && activeCol = "")) {
-        Sleep(5000)
-        return true
+        return SleepCancelable(Integer(gCfg.Get("fixed_delay_ms", 5000)))
     }
 
     if (WinExist("A") != hwnd)
@@ -1279,6 +1287,7 @@ LoadConfig() {
         "color_tolerance", 18,
         "start_appear_timeout_ms", 10000,
         "response_timeout_ms", 180000,
+        "fixed_delay_ms", 5000,
         "post_stop_delay_ms", 250,
         "copy_btn_x", 0,
         "copy_btn_y", 0,
@@ -1317,6 +1326,12 @@ LoadConfig() {
                     gCopySteps := rt["copy_steps"]
                 if rt.Has("copy_steps_summary")
                     gCopyStepsSummary := Trim(String(rt["copy_steps_summary"]))
+                if rt.Has("gui_mode")
+                    gGuiMode := BooleanVal(rt["gui_mode"])
+                if rt.Has("suppress_tooltips")
+                    gSuppressTooltips := BooleanVal(rt["suppress_tooltips"])
+                else
+                    gSuppressTooltips := gGuiMode
                 if rt.Has("ahk") && rt["ahk"] is Map {
                     for k, v in rt["ahk"]
                         gCfg[k] := v
@@ -1476,8 +1491,35 @@ StripBom(str) {
     return StrReplace(str, Chr(0xFEFF), "")
 }
 
-ShowTip(text, ms := 2500) {
+RecordLastNotice(text) {
+    global STATUS_PATH, gNoticeSeq, gLastNoticeId, gLastNoticeText, gLastNoticeTs, gLastState, gLastTurn, gLastCmdId, gHealth, gHealthDetail, gConsecFailures
+    gNoticeSeq += 1
+    gLastNoticeId := gNoticeSeq
+    gLastNoticeText := String(text)
+    gLastNoticeTs := FormatTime(, "yyyy-MM-ddTHH:mm:ss")
+    json := '{'
+        . '"state":"' . JsonEscape(gLastState) . '",'
+        . '"turn":' . Integer(gLastTurn) . ','
+        . '"command":"notice",'
+        . '"command_id":' . Integer(gLastCmdId) . ','
+        . '"message":"' . JsonEscape(gLastNoticeText) . '",'
+        . '"health":"' . JsonEscape(gHealth) . '",'
+        . '"health_detail":"' . JsonEscape(gHealthDetail) . '",'
+        . '"consecutive_failures":' . Integer(gConsecFailures) . ','
+        . '"last_notice":{"id":' . Integer(gLastNoticeId) . ',"message":"' . JsonEscape(gLastNoticeText) . '","timestamp":"' . gLastNoticeTs . '"},'
+        . '"updated_at":"' . gLastNoticeTs . '",'
+        . '"source":"ahk"'
+        . '}'
+    AtomicWriteUtf8Raw(STATUS_PATH, json)
+}
+
+ShowTip(text, ms := 2500, allowInGui := false) {
+    global gGuiMode, gSuppressTooltips
     static clearTip := () => ToolTip()
+    if (!allowInGui && (gSuppressTooltips || gGuiMode)) {
+        RecordLastNotice(text)
+        return
+    }
     SetTimer(clearTip, 0)
     ToolTip(text)
     if (ms > 0)

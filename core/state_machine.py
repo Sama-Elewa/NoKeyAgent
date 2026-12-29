@@ -223,6 +223,8 @@ class AgentStateMachine:
         fail_on_blocked: bool = False,
         model_override: str | None = None,
         manual_mode: bool = False,
+        gui_mode: bool = False,
+        suppress_tooltips: bool | None = None,
     ) -> None:
         self.settings = settings
         self._on_status_change = on_status_change
@@ -233,6 +235,11 @@ class AgentStateMachine:
         )
         self._stop_reason = "Stopped by user."
         self.quit_ahk_on_exit: bool | None = quit_ahk_on_exit
+        self.gui_mode: bool = bool(gui_mode)
+        self.suppress_tooltips: bool = (
+            bool(suppress_tooltips) if suppress_tooltips is not None else bool(gui_mode)
+        )
+        self._waiting_reason: str = ""
         self.standalone_task_notice: str = (
             standalone_task_notice.strip()
             if isinstance(standalone_task_notice, str) and standalone_task_notice.strip()
@@ -502,6 +509,16 @@ class AgentStateMachine:
 
     # ---------- Health & IPC helpers ----------
 
+    def _is_chat_input_calibrated(self) -> bool:
+        if not self.calibration_path.exists():
+            return False
+        try:
+            x = int(self.ahk_cfg.get("chat_input_x", 0))
+            y = int(self.ahk_cfg.get("chat_input_y", 0))
+        except (TypeError, ValueError):
+            return False
+        return not (x == 0 and y == 0)
+
     def _export_runtime_config(self) -> Path | None:
         try:
             return export_runtime_config(
@@ -509,6 +526,8 @@ class AgentStateMachine:
                 self.repo_root,
                 state_dir=self.state_dir,
                 model_id=self.active_profile,
+                gui_mode=getattr(self, "gui_mode", False),
+                suppress_tooltips=getattr(self, "suppress_tooltips", getattr(self, "gui_mode", False)),
             )
         except Exception as exc:
             self.log("WARN", f"Could not export state\\ahk_runtime.json: {exc}")
@@ -695,6 +714,22 @@ class AgentStateMachine:
             self.log("INFO", f"Stop requested before send/capture: {reason}")
             return False, "stopped", State.EXIT
         self._export_runtime_config()
+        if self.manual_mode and not self._is_chat_input_calibrated():
+            wait_msg = (
+                f"Turn {self.session['turn']}: Manual Mode — outgoing.txt ready. "
+                "Copy ipc\\outgoing.txt to your chat, then copy the reply and press Ctrl+Alt+M (or click Manual Capture)."
+            )
+            self._pending_question = wait_msg
+            self._waiting_reason = "manual_mode_outgoing_ready"
+            self.log("INFO", wait_msg)
+            self._write_status(
+                command="notify",
+                message=wait_msg,
+                bump_id=True,
+                health="ready",
+                health_detail=wait_msg,
+            )
+            return False, "manual_mode_outgoing_ready", State.BLOCKED_WAITING
         busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
         cmd_id = self._write_status(
             command="send_and_capture",
@@ -735,9 +770,15 @@ class AgentStateMachine:
                 cmd = st.get("command")
                 if cmd == "capture_done":
                     if self.manual_mode:
+                        wait_msg = (
+                            f"Turn {self.session['turn']}: Response copied. "
+                            "Review or re-copy if needed, then press Ctrl+Alt+M (or click Manual Capture) to continue."
+                        )
+                        self._pending_question = wait_msg
+                        self._waiting_reason = "manual_mode_post_copy"
                         self._record_capture_success("Response copied. Waiting for Ctrl+Alt+M (Manual Mode).")
                         self.log("INFO", "Manual Mode: response copied -> waiting for Ctrl+Alt+M (or Manual Capture) to continue.")
-                        return False, "manual_mode_wait", State.BLOCKED_WAITING
+                        return False, "manual_mode_post_copy", State.BLOCKED_WAITING
                     self._record_capture_success("Last capture succeeded.")
                     return True, "", None
                 if cmd == "capture_failed":
@@ -1298,7 +1339,7 @@ class AgentStateMachine:
     def _do_process(self) -> State:
         max_turns = int(self.limits.get("max_turns", 25))
         max_consec = int(self.limits.get("max_consecutive_errors", 3))
-        max_calls = int(self.limits.get("max_tool_calls_per_turn", 15))
+        max_calls = int(self.limits.get("max_tool_calls_per_turn", 20))
 
         if int(self.session.get("turn", 0)) > max_turns:
             msg = f"Circuit breaker: exceeded max_turns ({max_turns})."
@@ -1477,11 +1518,14 @@ class AgentStateMachine:
             if not self._has_nonempty_incoming():
                 self.log("WARN", "Manual capture ignored: ipc\\incoming.json is empty.")
                 return State.BLOCKED_WAITING
+            waiting_reason = getattr(self, "_waiting_reason", "")
+            self._waiting_reason = ""
             self._reset_errors()
             self._last_block_reason = ""
             self._record_capture_success("Manual capture succeeded.")
             self._mark_first_run_done()
-            self.session["turn"] = int(self.session.get("turn", 0)) + 1
+            if waiting_reason not in ("manual_mode_post_copy", "manual_mode_outgoing_ready"):
+                self.session["turn"] = int(self.session.get("turn", 0)) + 1
             self._save_session()
             self.log("INFO", "Manual capture received from blocked waiting -> process.")
             return State.PROCESS

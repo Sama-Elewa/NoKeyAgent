@@ -331,7 +331,7 @@ class TestGuiControllerQueueExecution(unittest.TestCase):
             self.assertFalse((base / "state" / "session.json").exists())
 
             status = json.loads((base / "ipc" / "status.json").read_text(encoding="utf-8"))
-            self.assertEqual(status["command"], "quit_ahk")
+            self.assertEqual(status["command"], "notify")
             q, _ = ctrl.load_task_queue()
             self.assertEqual([it.status for it in q.items], ["done", "done", "done"])
             self.assertIsNone(q.active_index)
@@ -364,7 +364,7 @@ class TestGuiControllerQueueExecution(unittest.TestCase):
             self.assertEqual(len(record), 2)
             self.assertIsNone(record[1]["standalone_task_notice"])
             status2 = json.loads((base / "ipc" / "status.json").read_text(encoding="utf-8"))
-            self.assertEqual(status2["command"], "quit_ahk")
+            self.assertEqual(status2["command"], "notify")
 
     def test_manual_advance_false_pauses_between_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -407,7 +407,7 @@ class TestGuiControllerQueueExecution(unittest.TestCase):
             q2, _ = ctrl.load_task_queue()
             self.assertEqual([it.status for it in q2.items], ["done", "done", "done"])
             status2 = json.loads((base / "ipc" / "status.json").read_text(encoding="utf-8"))
-            self.assertEqual(status2["command"], "quit_ahk")
+            self.assertEqual(status2["command"], "notify")
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -426,7 +426,7 @@ class TestGuiControllerQueueExecution(unittest.TestCase):
             q4, _ = ctrl2.load_task_queue()
             self.assertEqual([it.status for it in q4.items], ["skipped", "done"])
             status3 = json.loads((base / "ipc" / "status.json").read_text(encoding="utf-8"))
-            self.assertEqual(status3["command"], "quit_ahk")
+            self.assertEqual(status3["command"], "notify")
 
     def test_recover_running_on_reload_and_explicit_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -441,7 +441,7 @@ class TestGuiControllerQueueExecution(unittest.TestCase):
             q, _ = ctrl.load_task_queue()
             self.assertEqual([it.status for it in q.items], ["paused", "pending"])
             status = json.loads((base / "ipc" / "status.json").read_text(encoding="utf-8"))
-            self.assertEqual(status["command"], "quit_ahk")
+            self.assertEqual(status["command"], "notify")
 
             q_stale = create_queue(["Stale"])
             mark_running(q_stale, q_stale.items[0].id)

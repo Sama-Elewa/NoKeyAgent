@@ -214,5 +214,45 @@ class TestPhase12DoctorAndLauncher(unittest.TestCase):
             self.assertEqual(line, expected)
 
 
+class TestPhase12RuntimeExportAndFixedDelay(unittest.TestCase):
+    def test_fixed_delay_ms_round_trips_in_build_settings_update(self) -> None:
+        form = _valid_form_values()
+        form["ahk"]["fixed_delay_ms"] = "7500"
+        updated = build_settings_update({}, form)
+        self.assertEqual(updated["ahk"]["fixed_delay_ms"], 7500)
+
+    def test_export_runtime_config_includes_gui_mode_and_suppress_tooltips(self) -> None:
+        from core.profiles import export_runtime_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(parents=True)
+            out_path = export_runtime_config(
+                {"profile": "gemini", "ahk": {"fixed_delay_ms": 5000}},
+                REPO_ROOT,
+                state_dir=state_dir,
+                gui_mode=True,
+                suppress_tooltips=True,
+            )
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(data["gui_mode"])
+            self.assertTrue(data["suppress_tooltips"])
+            self.assertEqual(data["ahk"]["fixed_delay_ms"], 5000)
+
+    def test_reset_settings_preserves_read_only_paths(self) -> None:
+        existing = {
+            "paths": {
+                "base_dir": ".",
+                "workspace_root": "workspace",
+                "ipc_dir": "ipc",
+                "state_dir": "state",
+                "log_file": "logs/agent.log",
+            },
+            "profile": "gemini",
+        }
+        reset = reset_settings_to_defaults(existing, active_model_id="gemini")
+        self.assertEqual(reset["paths"], existing["paths"])
+
+
 if __name__ == "__main__":
     unittest.main()

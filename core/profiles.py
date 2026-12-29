@@ -83,6 +83,7 @@ DEFAULT_AHK_CONFIG: dict[str, Any] = {
     "color_tolerance": 18,
     "start_appear_timeout_ms": 10000,
     "response_timeout_ms": 180000,
+    "fixed_delay_ms": 5000,
     "post_stop_delay_ms": 250,
     "copy_btn_x": 0,
     "copy_btn_y": 0,
@@ -960,6 +961,8 @@ def export_runtime_config(
     state_dir: Path,
     model_id: str | None = None,
     profiles_dir: Path | None = None,
+    gui_mode: bool = False,
+    suppress_tooltips: bool = False,
 ) -> Path:
     """Export validated effective config to state/ahk_runtime.json for ahk/bridge.ahk."""
     resolved_state = Path(state_dir)
@@ -989,6 +992,8 @@ def export_runtime_config(
         "calibration_read_path": str(cal_read_path),
         "calibration_write_path": str(cal_write_path),
         "legacy_calibration_fallback": str(resolved_state / LEGACY_CAL_FILENAME),
+        "gui_mode": bool(gui_mode),
+        "suppress_tooltips": bool(suppress_tooltips),
         "warnings": warnings,
         "ahk": {
             k: v

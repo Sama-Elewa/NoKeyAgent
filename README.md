@@ -21,7 +21,7 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
    The `guarded` mode lets the AI inspect files automatically but asks before it changes files or runs commands. Before your first task, focus your chat browser window and press **`Ctrl+Alt+C`** for each dynamic calibration step shown by the tooltips (`2 + click_point` steps from the active model's `copy_steps`: chat input box, idle Stop/Send pixel, and any `click_point` labels). When calibration is complete, focus the chat window and press **`Ctrl+Alt+S`** to start the task (or click **Start** in the GUI, which auto-triggers when calibrated).
 6. **Stay with the run:** Leave the mouse and keyboard alone while NoKeyAgent enters prompts and copies replies. Review approval prompts in the console when using `guarded` mode. The run finishes when the AI is done, or pauses for your answer if it asks a question. For a new browser chat thread, open that thread in your browser and start NoKeyAgent with `--fresh` again.
 
-**Prefer a window instead of the console?** Run `launch_agent.bat --gui`. The 4-tab GUI (**Live Run View**, **Project Memory**, **Saved Routines**, **Settings**) lets you choose a workspace, task, workflow, permission mode, and skill; run a sequential task queue; configure model templates, `copy_steps`, and `config\settings.json` with **Test Copy**; and manage calibration, memory, routines, logs, and run history/undo.
+**Prefer a window instead of the console?** Run `launch_agent.bat --gui`. The 4-tab GUI (**Live Run View**, **Outgoing**, **Project Memory**, **Saved Routines**) plus the top menu bar (**File**, **Settings**, **Tools**) lets you choose a workspace, task, workflow, permission mode, and skill; run a sequential task queue; inspect and copy outgoing prompts; open the singleton **Settings** dialog (with scrollable **Basic** and **Advanced** tabs) to configure model templates, `copy_steps`, and `config\settings.json` with **Test Copy**; and manage calibration, memory, routines, logs, and run history/undo.
 
 **Before allowing changes:** `run_command` runs real commands with your Windows user privileges. Start with `guarded` (or `read_only` if you only want inspection), use a workspace you are comfortable letting the AI access, and review the [Safety Notes](#safety-notes).
 
@@ -35,7 +35,7 @@ NoKeyAgent lets a web-based AI chat work with files and commands in a folder on 
 - **Workspace sandbox:** File paths are restricted to `workspace/` with checks against `..` traversal, absolute escapes, sibling prefix collisions, symlink escapes, null bytes, and reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
 - **Windows-safe sanitization & atomic IPC:** All IPC writes use `.tmp` + atomic replace (`os.replace` / `FileMove`). Strips UTF-8 BOMs and invisible characters, extracts balanced JSON objects from fenced replies (even when JSON strings contain inner triple backticks), and writes `.bat`/`.cmd` files with CRLF endings while keeping all other files on LF.
 - **7-state orchestrator & circuit breakers:** Tracks `first_run`, turn count, consecutive errors, sandbox violations, and timeouts.
-- **4-tab desktop control GUI:** Manage runs and a sequential task queue (**Live Run View**), workspace notes (**Project Memory**), reusable recipes (**Saved Routines**), and model templates, copy steps, permissions, limits, and paths (**Settings**).
+- **4-tab desktop control GUI & Settings dialog:** Manage runs and a sequential task queue (**Live Run View**), inspect/copy outgoing prompts (**Outgoing** and top **Copy Outgoing** button), edit workspace notes (**Project Memory**), manage reusable recipes (**Saved Routines**), and open the singleton **Settings** dialog from the menu bar for model templates, copy steps, permissions, limits, timing, and read-only paths.
 - **Sequential task queue:** Run multiple tasks in order from **Live Run View** (`state/task_queue.json`). Earlier queued tasks clear `state/session.json`, inject a standalone-task notice, and continue without exiting AHK; only the final task triggers full exit.
 - **Optional project memory:** Keep editable, workspace-specific notes outside the project folder and opt in to including a size-limited copy in the initial prompt.
 - **Reusable saved routines:** Save task templates with a workspace, workflow, permission preset, optional skill, and memory setting, then explicitly launch them from the CLI or GUI.
@@ -163,7 +163,7 @@ python "core\main.py"
 
 ### Calibrate (`Ctrl+Alt+C`)
 
-Calibration is dynamic: `Ctrl+Alt+C` walks through **`2 + click_point`** steps derived from the active model's `copy_steps`. Hover over the target browser window and follow the tooltips:
+Calibration is dynamic: `Ctrl+Alt+C` walks through **`2 + click_point`** steps derived from the active model's `copy_steps`. Hover over the target browser window and follow the tooltips (step prompts stay visible until the next `Ctrl+Alt+C` press):
 
 1. **Step 1 — Chat input box:** Hover over the prompt input box and press `Ctrl+Alt+C`. Saves `chat_hwnd`, `chat_window_title_hint`, `chat_input_x`, and `chat_input_y`.
 2. **Step 2 — Idle Stop/Send pixel:** Make sure the model is **idle**, hover over the Stop/Send button area, and press `Ctrl+Alt+C`. Saves `stop_btn_x`, `stop_btn_y`, and `stop_btn_idle_color`.
@@ -222,7 +222,7 @@ Each turn, the model must return one JSON object (protocol version `1`) wrapped 
 }
 ```
 
-Up to `max_tool_calls_per_turn` calls (default `15`) run sequentially per turn:
+Up to `max_tool_calls_per_turn` calls (default `20`) run sequentially per turn:
 
 | Tool | Arguments | Purpose |
 | :--- | :--- | :--- |
@@ -260,6 +260,7 @@ All paths default to relative values resolved against the repository root (`"."`
     "color_tolerance": 18,
     "start_appear_timeout_ms": 10000,
     "response_timeout_ms": 180000,
+    "fixed_delay_ms": 5000,
     "post_stop_delay_ms": 250,
     "copy_retries": 3,
     "clip_wait_sec": 3.0,
@@ -367,22 +368,22 @@ Start the desktop control window alongside the AutoHotkey bridge:
 launch_agent.bat --gui
 ```
 
-The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, and **`Start`**, **`Stop`**, **`Fresh`**, and **`Manual Capture`**. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume). Clicking **`Manual Capture`** (the GUI equivalent of **`Ctrl+Alt+M`**) stays enabled while running: it reads your clipboard, writes it to `ipc\incoming.json`, and emits `manual_capture` to `ipc\ahk_event.json` (warning if no `{` is found).
+The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, **`Start`**, **`Stop`**, **`Fresh`**, **`Manual Capture`**, and an unchecked-by-default **`Manual Mode`** checkbox. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume). Clicking **`Manual Capture`** (the GUI equivalent of **`Ctrl+Alt+M`**) stays enabled while running: it reads your clipboard, writes it to `ipc\incoming.json`, and emits `manual_capture` to `ipc\ahk_event.json` (warning if no `{` is found). When **`Manual Mode`** is checked, each AHK `capture_done` pauses in `blocked waiting` until you press **`Ctrl+Alt+M`** or click **`Manual Capture`** to continue.
 
-The GUI is organized into **4 tabs**:
+A top menu bar provides **`File`** (`Open Outgoing File`, `Open Logs`, `Exit`), **`Settings`** (`Open Settings...`, `Calibrate Target Window...`), and **`Tools`** (`Undo Last Run`, `History`, `Run Doctor`). The main window is organized into **4 tabs**:
 
 1. **`Live Run View`:**
    - **Task Queue** (sequential execution persisted in `state\task_queue.json`; each queued task deletes `state\session.json` to start in a fresh session, injects `"Previous task is finished; treat this as a new standalone task."` on subsequent tasks, and exits AHK only after the final task). Controls: **`Add`**, **`Edit`**, **`Remove`**, **`Up`**, **`Down`**, **`Clear Done`**, **`Clear`**, **`Auto-advance`** (default on), **`Pause after current`**, **`Run Queue`**, plus failure/pause recovery banner buttons **`Retry`**, **`Skip`**, and **`Stop Queue`**.
    - **Current Plan / Step**
    - **Log Output**
-2. **`Project Memory`:** View, edit, and save workspace-specific Markdown notes under `state\memory\`.
-3. **`Saved Routines`:** Save, load, run, or delete manual task routines under `state\routines\`.
-4. **`Settings` (scrollable):**
-   - **Model & Navigation:** Active model selector, **`Apply & Reload Bridge`**, **`New Model...`**, **`Test Copy`**, **`Refresh`**, **`Focus chat input box before executing copy steps`**, template fields (Display Name, Window Title Hint, Stop Detect Mode, Send Method), visual **`Copy Steps Pipeline`** builder, **`How to Find Copy Steps...`**, **`Advanced JSON`** toggle, **`Save Changes`**, and **`Reset / Delete Override`**. **`Test Copy`** sends `test_copy` to AHK and previews up to **300 chars** in the GUI (**400 chars** from AHK) while restoring the prior clipboard unless cancelled.
-   - **Permissions & Safety:** Permission preset and per-tool overrides.
-   - **Limits & Memory:** Turn/error/tool/timeout/read/output limits, default Project Memory toggle, Memory Max Chars, and History Max Runs Kept.
-   - **Advanced Timing & Paths** (collapsible): Timing and enter trigger options plus read-only `paths.*` display.
-   - **Footer (`config\settings.json`):** **`Save Settings`**, **`Reload from Disk`**, **`Reset Settings to Defaults`**.
+2. **`Outgoing`:** Auto-refreshing preview of `ipc\outgoing.txt` with header metadata, paired with the top **`Copy Outgoing`** button for quick manual copying.
+3. **`Project Memory`:** View, edit, and save workspace-specific Markdown notes under `state\memory\`.
+4. **`Saved Routines`:** Save, load, run, or delete manual task routines under `state\routines\`.
+
+Opening **`Settings -> Open Settings...`** launches a singleton non-modal **`NoKeyAgent Settings`** dialog with two scrollable tabs:
+- **`Basic`:** **Model & Navigation** (active model selector, **`Apply & Reload Bridge`**, **`New Model...`**, **`Test Copy`**, **`Refresh`**, **`Focus chat input box before executing copy steps`**, template fields, visual **`Copy Steps Pipeline`** builder, **`How to Find Copy Steps...`**, **`Advanced JSON`** toggle, **`Save Changes`**, **`Reset / Delete Override`**; **`Test Copy`** sends `test_copy` to AHK and previews up to **300 chars** in the GUI / **400 chars** from AHK while restoring the prior clipboard unless cancelled), **Permissions & Safety** (preset and per-tool overrides), and **Limits & Memory** (turn/error/tool/timeout/read/output limits, default Project Memory toggle, Memory Max Chars, and History Max Runs Kept).
+- **`Advanced`:** **Orchestrator**, **AHK Timing** (including cancelable `fixed_delay_ms` for `fixed_delay` stop detection and `quit_ahk_on_finish`), **Enter Trigger**, and read-only `paths.*` display.
+- **Shared Footer (`config\settings.json`):** **`Save Settings`**, **`Reload from Disk`**, **`Reset Settings to Defaults`**, and **`Close`**.
 
 Bottom **Quick Actions** bar: **`Undo Last Run`**, **`History`**, **`Open Logs`**, **`Run Doctor`**, and **`Calibrate...`**.
 
