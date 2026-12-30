@@ -331,6 +331,7 @@ DEFAULT_EDITABLE_SETTINGS: dict[str, Any] = {
     },
     "limits": {
         "max_turns": 25,
+        "ignore_max_turns": False,
         "max_consecutive_errors": 3,
         "max_tool_calls_per_turn": 20,
         "default_command_timeout_sec": 30,
@@ -455,6 +456,7 @@ def build_settings_update(base_settings: dict[str, Any], form_values: dict[str, 
     )
     for key, label, min_v, max_v in int_limits:
         lim_out[key] = _parse_int_field(lim_in.get(key), label, min_value=min_v, max_value=max_v)
+    lim_out["ignore_max_turns"] = bool(lim_in.get("ignore_max_turns", False))
 
     if lim_out["default_command_timeout_sec"] > lim_out["max_command_timeout_sec"]:
         raise ValueError(
@@ -791,6 +793,26 @@ class GuiController:
             return False
         session_path.unlink()
         return True
+
+    def reset_turns(self) -> bool:
+        """Reset the turn counter to 0 for the active run or saved session.json."""
+        machine = self.machine
+        if machine is not None and isinstance(getattr(machine, "session", None), dict):
+            machine.session["turn"] = 0
+            if hasattr(machine, "_save_session"):
+                try:
+                    machine._save_session()
+                except Exception:
+                    pass
+            return True
+        session_path = self.paths["session_path"]
+        if session_path.exists():
+            data = safe_read_json(session_path, default=None)
+            if isinstance(data, dict):
+                data["turn"] = 0
+                atomic_write_json(session_path, data)
+                return True
+        return False
 
     def read_health_badge(self) -> dict[str, str]:
         """Read latest bridge/orchestrator health from status.json or calibration state."""
@@ -2219,6 +2241,74 @@ class GuiController:
         self._emit_queue_update(q, paused_reason="stopped")
 
 
+class _Tooltip:
+    """Lightweight delayed hover tooltip for tkinter/ttk widgets."""
+
+    def __init__(self, tk_mod: Any, widget: Any, text: str, delay_ms: int = 450) -> None:
+        self._tk = tk_mod
+        self._widget = widget
+        self._text = text
+        self._delay_ms = delay_ms
+        self._after_id: str | None = None
+        self._tip: Any | None = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _event: Any = None) -> None:
+        self._cancel()
+        try:
+            self._after_id = self._widget.after(self._delay_ms, self._show)
+        except Exception:
+            self._after_id = None
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self._widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self) -> None:
+        self._after_id = None
+        if self._tip is not None:
+            return
+        try:
+            x = self._widget.winfo_rootx() + 14
+            y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
+            tip = self._tk.Toplevel(self._widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{x}+{y}")
+            lbl = self._tk.Label(
+                tip,
+                text=self._text,
+                justify=self._tk.LEFT,
+                background="#ffffe0",
+                foreground="#1f2328",
+                relief=self._tk.SOLID,
+                borderwidth=1,
+                padx=6,
+                pady=3,
+                wraplength=320,
+                font=("Segoe UI", 8),
+            )
+            lbl.pack()
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event: Any = None) -> None:
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
 class _ApprovalModal:
     """Inline modal dialog displaying tool preview or plan approval controls."""
 
@@ -2391,6 +2481,7 @@ class NoKeyAgentGUI:
         self._active_modal: _ApprovalModal | None = None
         self._settings_win: Any | None = None
         self._settings_notebook: Any | None = None
+        self._popout_windows: dict[str, dict[str, Any]] = {}
         self._closing = False
 
         self._skills_list, skill_warn = self.controller.load_available_skills()
@@ -2450,11 +2541,13 @@ class NoKeyAgentGUI:
         self._settings_click_points_changed: bool = False
         self._selected_settings_model_id: str = self.active_model_id or ""
         self._last_notice_id: int = 0
+        self._last_outgoing_sig: tuple[bool, int, int] | None = None
         self.outgoing_meta_var = tk.StringVar(value="ipc/outgoing.txt: (empty)")
         self.settings_model_var = tk.StringVar(value="")
         self.settings_display_name_var = tk.StringVar(value="")
         self.settings_title_hint_var = tk.StringVar(value="")
         self.settings_stop_mode_var = tk.StringVar(value=STOP_DETECT_MODE_KEY_TO_LABEL["match_idle"])
+        self.settings_fixed_delay_sec_var = tk.StringVar(value="5")
         self.settings_send_method_var = tk.StringVar(value=SEND_METHOD_KEY_TO_LABEL["enter"])
         self.settings_focus_input_var = tk.BooleanVar(value=True)
         self.settings_meta_var = tk.StringVar(value="")
@@ -2472,7 +2565,9 @@ class NoKeyAgentGUI:
         self.app_limit_vars: dict[str, Any] = {
             key: tk.StringVar(value=str(val))
             for key, val in DEFAULT_EDITABLE_SETTINGS["limits"].items()
+            if key != "ignore_max_turns"
         }
+        self.app_ignore_max_turns_var = tk.BooleanVar(value=False)
         self.app_use_memory_var = tk.BooleanVar(value=False)
         self.app_memory_max_chars_var = tk.StringVar(value="2000")
         self.app_history_max_runs_var = tk.StringVar(value="20")
@@ -2563,8 +2658,10 @@ class NoKeyAgentGUI:
         self.ws_entry.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(0, 6))
         self.browse_btn = ttk.Button(setup, text="Browse...", command=self._browse_workspace)
         self.browse_btn.grid(row=0, column=4, padx=(0, 4))
+        _Tooltip(tk, self.browse_btn, "Pick a target workspace folder for the agent to operate in.")
         self.default_ws_btn = ttk.Button(setup, text="Default", command=self._reset_workspace)
         self.default_ws_btn.grid(row=0, column=5, padx=(0, 10))
+        _Tooltip(tk, self.default_ws_btn, "Reset the workspace path back to the default from settings.json.")
 
         self.health_badge = tk.Label(
             setup,
@@ -2590,6 +2687,7 @@ class NoKeyAgentGUI:
         )
         self.workflow_cb.pack(side=tk.LEFT, padx=(0, 12))
         self.workflow_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_mode_display())
+        _Tooltip(tk, self.workflow_cb, "ask = answer only, plan = propose a plan first, do = execute tools directly.")
 
         ttk.Label(controls_row, text="Permissions:").pack(side=tk.LEFT, padx=(0, 4))
         self.mode_cb = ttk.Combobox(
@@ -2601,6 +2699,7 @@ class NoKeyAgentGUI:
         )
         self.mode_cb.pack(side=tk.LEFT, padx=(0, 12))
         self.mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_mode_display())
+        _Tooltip(tk, self.mode_cb, "auto = allow safe tools automatically, guarded = ask before writes/commands, read_only = block modifications.")
 
         ttk.Label(controls_row, text="Skill:").pack(side=tk.LEFT, padx=(0, 4))
         self.skill_cb = ttk.Combobox(
@@ -2612,6 +2711,7 @@ class NoKeyAgentGUI:
         )
         self.skill_cb.pack(side=tk.LEFT, padx=(0, 12))
         self.skill_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_skill_changed())
+        _Tooltip(tk, self.skill_cb, "Optional prompt/behavior preset injected into the initial prompt.")
 
         ttk.Label(
             setup,
@@ -2629,39 +2729,69 @@ class NoKeyAgentGUI:
         ).grid(row=3, column=0, columnspan=7, sticky="w", pady=(4, 0))
 
         # --- Row 1: Task Box + Start / Stop / Fresh ---
-        task_frame = ttk.LabelFrame(main, text="Task (written to ipc/task.txt on Start)", padding=8)
+        task_frame = ttk.LabelFrame(main, text="Task (written to ipc/task.txt on Start)", padding=6)
         task_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         task_frame.columnconfigure(0, weight=1)
+        task_frame.rowconfigure(1, weight=1)
 
-        self.task_text = tk.Text(task_frame, height=4, wrap=tk.WORD, font=("Segoe UI", 9))
+        task_hdr = ttk.Frame(task_frame)
+        task_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 2))
+
+        self.task_text = tk.Text(task_frame, height=3, wrap=tk.WORD, font=("Segoe UI", 9))
+        self._make_popout_button(
+            task_hdr,
+            key="task",
+            title="Task (ipc/task.txt)",
+            source_widget=self.task_text,
+            editable=True,
+            font=("Segoe UI", 10),
+            width=9,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
         task_scroll = ttk.Scrollbar(task_frame, orient=tk.VERTICAL, command=self.task_text.yview)
         self.task_text.configure(yscrollcommand=task_scroll.set)
-        self.task_text.grid(row=0, column=0, sticky="ew")
-        task_scroll.grid(row=0, column=1, sticky="ns", padx=(0, 8))
+        self.task_text.grid(row=1, column=0, sticky="nsew")
+        task_scroll.grid(row=1, column=1, sticky="ns", padx=(0, 8))
 
         run_btns = ttk.Frame(task_frame)
-        run_btns.grid(row=0, column=2, sticky="ns")
+        run_btns.grid(row=1, column=2, sticky="ns")
         self.start_btn = ttk.Button(run_btns, text="Start", width=14, command=self._on_start)
         self.start_btn.pack(pady=(0, 4))
+        _Tooltip(tk, self.start_btn, "Save the task to ipc/task.txt and start the agent run.")
         self.stop_btn = ttk.Button(
             run_btns, text="Stop", width=14, command=self._on_stop, state=tk.DISABLED
         )
         self.stop_btn.pack(pady=(0, 4))
-        self.fresh_btn = ttk.Button(run_btns, text="Fresh", width=14, command=self._on_fresh)
-        self.fresh_btn.pack(pady=(0, 4))
-        self.copy_outgoing_top_btn = ttk.Button(
-            run_btns, text="Copy Outgoing", width=14, command=self._on_copy_outgoing
-        )
-        self.copy_outgoing_top_btn.pack(pady=(0, 4))
+        _Tooltip(tk, self.stop_btn, "Politely stop the active run after the current step.")
         self.manual_capture_btn = ttk.Button(
             run_btns, text="Manual Capture", width=14, command=self._on_manual_capture
         )
-        self.manual_capture_btn.pack(pady=(0, 4))
+        self.manual_capture_btn.pack()
+        _Tooltip(tk, self.manual_capture_btn, "Send the AI reply currently in your clipboard to the agent (same as Ctrl+Alt+M).")
+
+        task_bottom = ttk.Frame(task_frame)
+        task_bottom.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         self.manual_mode_var = tk.BooleanVar(value=False)
         self.manual_mode_chk = ttk.Checkbutton(
-            run_btns, text="Manual Mode", variable=self.manual_mode_var
+            task_bottom,
+            text="Manual Mode",
+            variable=self.manual_mode_var,
+            command=self._on_manual_mode_toggled,
         )
-        self.manual_mode_chk.pack(anchor="w")
+        self.manual_mode_chk.pack(side=tk.RIGHT)
+        _Tooltip(tk, self.manual_mode_chk, "Disable auto-send/auto-copy. Auto-copies outgoing.txt to your clipboard so you can paste it and use Manual Capture.")
+        self.copy_outgoing_top_btn = ttk.Button(
+            task_bottom, text="Copy Outgoing", width=14, command=self._on_copy_outgoing
+        )
+        self.copy_outgoing_top_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        _Tooltip(tk, self.copy_outgoing_top_btn, "Copy the current ipc/outgoing.txt prompt or tool results to your clipboard.")
+        self.fresh_btn = ttk.Button(task_bottom, text="Reset Turns", width=12, command=self._on_fresh)
+        self.fresh_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        _Tooltip(tk, self.fresh_btn, "Reset the turn counter back to 0 (works live during an active run or on saved session.json).")
+        self.clear_task_btn = ttk.Button(
+            task_bottom, text="Clear Task.txt", width=13, command=self._on_clear_task
+        )
+        self.clear_task_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        _Tooltip(tk, self.clear_task_btn, "Clear the task editor box and ipc/task.txt (asks for confirmation first).")
 
         # --- Row 2: Tabbed Live Run / Project Memory / Saved Routines / Settings ---
         self.notebook = ttk.Notebook(main)
@@ -2763,10 +2893,12 @@ class NoKeyAgentGUI:
             q_ctrl, text="Clear Done", width=10, command=self._on_queue_clear_done
         )
         self.queue_clear_done_btn.pack(side=tk.LEFT, padx=(0, 4))
+        _Tooltip(tk, self.queue_clear_done_btn, "Remove completed items from the queue list.")
         self.queue_clear_btn = ttk.Button(
             q_ctrl, text="Clear", width=7, command=self._on_queue_clear_all
         )
         self.queue_clear_btn.pack(side=tk.LEFT, padx=(0, 10))
+        _Tooltip(tk, self.queue_clear_btn, "Remove all tasks from the queue.")
         self.queue_auto_advance_chk = ttk.Checkbutton(
             q_ctrl,
             text="Auto-advance",
@@ -2774,6 +2906,7 @@ class NoKeyAgentGUI:
             command=self._on_queue_toggle_auto_advance,
         )
         self.queue_auto_advance_chk.pack(side=tk.LEFT, padx=(0, 8))
+        _Tooltip(tk, self.queue_auto_advance_chk, "Automatically start the next queued task when the current one finishes.")
         self.queue_pause_after_chk = ttk.Checkbutton(
             q_ctrl,
             text="Pause after current",
@@ -2781,10 +2914,12 @@ class NoKeyAgentGUI:
             command=self._on_queue_toggle_pause_after,
         )
         self.queue_pause_after_chk.pack(side=tk.LEFT, padx=(0, 8))
+        _Tooltip(tk, self.queue_pause_after_chk, "Stop advancing the queue after the currently running task completes.")
         self.queue_run_btn = ttk.Button(
             q_ctrl, text="Run Queue", width=11, command=self._on_run_queue
         )
         self.queue_run_btn.pack(side=tk.RIGHT)
+        _Tooltip(tk, self.queue_run_btn, "Run all pending tasks in the queue sequentially.")
 
         self.queue_banner_frame = ttk.Frame(queue_box)
         self.queue_banner_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
@@ -2814,29 +2949,51 @@ class NoKeyAgentGUI:
 
         plan_box = ttk.LabelFrame(paned, text="Current Plan / Step", padding=4)
         plan_box.columnconfigure(0, weight=1)
-        plan_box.rowconfigure(0, weight=1)
+        plan_box.rowconfigure(1, weight=1)
+        plan_hdr = ttk.Frame(plan_box)
+        plan_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 2))
         self.plan_text = tk.Text(
             plan_box, height=6, wrap=tk.WORD, font=("Consolas", 9), state=tk.DISABLED
         )
+        self._make_popout_button(
+            plan_hdr,
+            key="plan",
+            title="Current Plan / Step",
+            source_widget=self.plan_text,
+            editable=False,
+            font=("Consolas", 10),
+            width=9,
+        ).pack(side=tk.RIGHT)
         plan_scroll = ttk.Scrollbar(plan_box, orient=tk.VERTICAL, command=self.plan_text.yview)
         self.plan_text.configure(yscrollcommand=plan_scroll.set)
-        self.plan_text.grid(row=0, column=0, sticky="nsew")
-        plan_scroll.grid(row=0, column=1, sticky="ns")
+        self.plan_text.grid(row=1, column=0, sticky="nsew")
+        plan_scroll.grid(row=1, column=1, sticky="ns")
         paned.add(plan_box, weight=1)
 
         log_box = ttk.LabelFrame(paned, text="Log Output", padding=4)
         log_box.columnconfigure(0, weight=1)
-        log_box.rowconfigure(0, weight=1)
+        log_box.rowconfigure(1, weight=1)
+        log_hdr = ttk.Frame(log_box)
+        log_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 2))
         self.log_text = tk.Text(
             log_box, height=12, wrap=tk.WORD, font=("Consolas", 9), state=tk.DISABLED
         )
+        self._make_popout_button(
+            log_hdr,
+            key="log",
+            title="Log Output",
+            source_widget=self.log_text,
+            editable=False,
+            font=("Consolas", 10),
+            width=9,
+        ).pack(side=tk.RIGHT)
         self.log_text.tag_configure("INFO", foreground="#1f2328")
         self.log_text.tag_configure("WARN", foreground="#9a6700")
         self.log_text.tag_configure("ERROR", foreground="#cf222e")
         log_scroll = ttk.Scrollbar(log_box, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scroll.set)
-        self.log_text.grid(row=0, column=0, sticky="nsew")
-        log_scroll.grid(row=0, column=1, sticky="ns")
+        self.log_text.grid(row=1, column=0, sticky="nsew")
+        log_scroll.grid(row=1, column=1, sticky="ns")
         paned.add(log_box, weight=3)
 
         # --- Tab: Outgoing ---
@@ -2844,6 +3001,7 @@ class NoKeyAgentGUI:
         out_tab.columnconfigure(0, weight=1)
         out_tab.rowconfigure(1, weight=1)
         self.notebook.add(out_tab, text="Outgoing")
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
 
         ttk.Label(
             out_tab,
@@ -2862,7 +3020,15 @@ class NoKeyAgentGUI:
         out_btns.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(out_btns, text="Copy Outgoing", command=self._on_copy_outgoing).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(out_btns, text="Open File", command=self._on_open_outgoing_file).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(out_btns, text="Refresh", command=self._refresh_outgoing_tab).pack(side=tk.LEFT)
+        ttk.Button(out_btns, text="Refresh", command=self._refresh_outgoing_tab).pack(side=tk.LEFT, padx=(0, 6))
+        self._make_popout_button(
+            out_btns,
+            key="outgoing",
+            title="Outgoing (ipc/outgoing.txt)",
+            source_widget=self.outgoing_text,
+            editable=False,
+            font=("Consolas", 10),
+        ).pack(side=tk.LEFT)
 
         # --- Tab 2: Project Memory ---
         mem_tab = ttk.Frame(self.notebook, padding=8)
@@ -2909,8 +3075,16 @@ class NoKeyAgentGUI:
             side=tk.LEFT, padx=(0, 6)
         )
         ttk.Button(mem_btns, text="Clear Memory", command=self._on_clear_memory).pack(
-            side=tk.LEFT
+            side=tk.LEFT, padx=(0, 6)
         )
+        self._make_popout_button(
+            mem_btns,
+            key="memory",
+            title="Project Memory",
+            source_widget=self.memory_text,
+            editable=True,
+            font=("Consolas", 10),
+        ).pack(side=tk.LEFT)
 
         # --- Tab 3: Saved Routines ---
         rt_tab = ttk.Frame(self.notebook, padding=8)
@@ -2976,21 +3150,21 @@ class NoKeyAgentGUI:
         # --- Row 3: Quick Actions ---
         actions = ttk.Frame(main)
         actions.grid(row=3, column=0, sticky="ew")
-        ttk.Button(actions, text="Undo Last Run", command=self._on_undo_last).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(actions, text="History", command=self._on_open_history).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(actions, text="Open Logs", command=self._on_open_logs).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(actions, text="Run Doctor", command=self._on_run_doctor).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(actions, text="Calibrate...", command=self._on_open_calibration).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
+        undo_btn = ttk.Button(actions, text="Undo Last Run", command=self._on_undo_last)
+        undo_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, undo_btn, "Restore file backups from the most recent completed run.")
+        hist_btn = ttk.Button(actions, text="History", command=self._on_open_history)
+        hist_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, hist_btn, "View past runs and undo any specific run's file edits.")
+        logs_btn = ttk.Button(actions, text="Open Logs", command=self._on_open_logs)
+        logs_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, logs_btn, "Open the agent log file for troubleshooting.")
+        doctor_btn = ttk.Button(actions, text="Run Doctor", command=self._on_run_doctor)
+        doctor_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, doctor_btn, "Run health checks on config, paths, profiles, and dependencies.")
+        cal_btn = ttk.Button(actions, text="Calibrate...", command=self._on_open_calibration)
+        cal_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, cal_btn, "Open the calibration dialog to map chat window coordinates or reset calibration.")
 
     def _selected_skill(self) -> Skill | None:
         name = self.skill_var.get().strip()
@@ -3049,7 +3223,6 @@ class NoKeyAgentGUI:
         run_state = tk.DISABLED if is_running else tk.NORMAL
         combo_state = tk.DISABLED if is_running else "readonly"
         self.start_btn.configure(state=run_state)
-        self.fresh_btn.configure(state=run_state)
         self.ws_entry.configure(state=run_state)
         self.browse_btn.configure(state=run_state)
         self.default_ws_btn.configure(state=run_state)
@@ -3129,8 +3302,8 @@ class NoKeyAgentGUI:
         self.state_var.set(State.ENTER.value)
         self.turn_var.set(str(machine.session.get("turn", 0)))
         if manual_mode:
-            self.status_msg_var.set("Running in Manual Mode (will pause for Ctrl+Alt+M / Manual Capture after each copy).")
-            self._set_plan_text("Manual Mode enabled: after each copy, press Ctrl+Alt+M or click Manual Capture to continue...")
+            self.status_msg_var.set("Running in Manual Mode (no auto-send or auto-copy; copy outgoing.txt, then copy reply + Ctrl+Alt+M / Manual Capture).")
+            self._set_plan_text("Manual Mode enabled: automatic sending and copying are disabled. Copy ipc\\outgoing.txt to your chat, then copy the reply and press Ctrl+Alt+M or click Manual Capture to continue...")
         else:
             self.status_msg_var.set("Running... auto-triggering chat window (Ctrl+Alt+S to manually trigger/resume).")
             self._set_plan_text("Auto-triggering run in calibrated chat window (Ctrl+Alt+S for manual trigger/resume, Ctrl+Alt+M for manual clipboard rescue)...")
@@ -3144,18 +3317,75 @@ class NoKeyAgentGUI:
 
     def _on_fresh(self) -> None:
         try:
-            removed = self.controller.reset_session()
+            reset = self.controller.reset_turns()
         except Exception as exc:
-            self.messagebox.showerror("Fresh Reset Failed", str(exc))
+            self.messagebox.showerror("Reset Turns Failed", str(exc))
             return
         self.turn_var.set("0")
-        self.state_var.set("idle")
-        msg = "Cleared state/session.json for a fresh chat." if removed else "No session.json found (already fresh)."
+        msg = "Turn counter reset to 0." if reset else "Turn counter reset to 0 (no active session yet)."
         self.status_msg_var.set(msg)
         self._append_log("INFO", msg)
 
+    def _on_clear_task(self) -> None:
+        if not self.messagebox.askyesno(
+            "Clear Task.txt",
+            "Are you sure you want to clear Task.txt?",
+        ):
+            return
+        self.task_text.delete("1.0", self.tk.END)
+        self.task_text.edit_modified(False)
+        task_path = self.controller.paths["task_path"]
+        try:
+            if task_path.exists():
+                task_path.write_text("", encoding="utf-8")
+        except Exception as exc:
+            self.messagebox.showerror("Clear Task.txt Failed", str(exc))
+            return
+        self._refresh_text_popout("task")
+        msg = "Cleared Task.txt."
+        self.status_msg_var.set(msg)
+        self._append_log("INFO", msg)
+
+    def _outgoing_file_sig(self, out_path: Path) -> tuple[bool, int, int]:
+        try:
+            if not out_path.exists():
+                return (False, 0, 0)
+            st = out_path.stat()
+            return (True, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))), int(st.st_size))
+        except OSError:
+            return (False, 0, 0)
+
+    def _maybe_refresh_outgoing_tab(self) -> bool:
+        out_path = self.controller.paths["ipc_dir"] / "outgoing.txt"
+        sig = self._outgoing_file_sig(out_path)
+        if sig == self._last_outgoing_sig:
+            return False
+        self._refresh_outgoing_tab()
+        return True
+
+    def _on_notebook_tab_changed(self, _event: Any = None) -> None:
+        try:
+            sel = self.notebook.select()
+            tab_text = self.notebook.tab(sel, "text") if sel else ""
+        except Exception:
+            return
+        if tab_text == "Outgoing":
+            self._maybe_refresh_outgoing_tab()
+
+    def _on_manual_mode_toggled(self) -> None:
+        enabled = bool(self.manual_mode_var.get())
+        try:
+            self.controller.export_runtime_config_for(self.active_model_id or None)
+        except Exception as exc:
+            self._append_log("WARN", f"Could not export runtime config after Manual Mode toggle: {exc}")
+            return
+        state_txt = "enabled" if enabled else "disabled"
+        self._append_log("INFO", f"Manual Mode {state_txt} (runtime config updated; GUI tooltips remain suppressed).")
+
     def _refresh_outgoing_tab(self) -> None:
         out_path = self.controller.paths["ipc_dir"] / "outgoing.txt"
+        sig = self._outgoing_file_sig(out_path)
+        self._last_outgoing_sig = sig
         meta = "ipc/outgoing.txt: (empty)"
         try:
             if out_path.exists():
@@ -3171,11 +3401,19 @@ class NoKeyAgentGUI:
         if hasattr(self, "outgoing_meta_var"):
             self.outgoing_meta_var.set(meta)
         if hasattr(self, "outgoing_text"):
+            try:
+                prev_y = self.outgoing_text.yview()[0]
+            except Exception:
+                prev_y = 0.0
             self.outgoing_text.configure(state=self.tk.NORMAL)
             self.outgoing_text.delete("1.0", self.tk.END)
             if text:
                 self.outgoing_text.insert("1.0", text)
             self.outgoing_text.configure(state=self.tk.DISABLED)
+            try:
+                self.outgoing_text.yview_moveto(prev_y if text else 0.0)
+            except Exception:
+                pass
 
     def _on_open_outgoing_file(self) -> None:
         import os
@@ -3188,26 +3426,39 @@ class NoKeyAgentGUI:
         except Exception as exc:
             self.messagebox.showerror("Open File", f"Could not open outgoing.txt: {exc}")
 
-    def _on_copy_outgoing(self) -> None:
+    def _copy_outgoing_to_clipboard(self, *, silent: bool = False) -> bool:
         out_path = self.controller.paths["ipc_dir"] / "outgoing.txt"
         try:
             text = safe_read_text(out_path) if out_path.exists() else ""
         except Exception as exc:
-            self.messagebox.showerror("Copy Outgoing", f"Could not read outgoing.txt: {exc}")
-            return
+            if silent:
+                self._append_log("WARN", f"Could not auto-copy outgoing.txt: {exc}")
+            else:
+                self.messagebox.showerror("Copy Outgoing", f"Could not read outgoing.txt: {exc}")
+            return False
         if not text.strip():
-            self.messagebox.showinfo("Copy Outgoing", "ipc/outgoing.txt is empty.")
-            return
+            if not silent:
+                self.messagebox.showinfo("Copy Outgoing", "ipc/outgoing.txt is empty.")
+            return False
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
             self.root.update_idletasks()
         except Exception as exc:
-            self.messagebox.showerror("Copy Outgoing", f"Could not copy to clipboard: {exc}")
-            return
-        msg = f"Copied ipc/outgoing.txt to clipboard ({len(text)} chars)."
-        self.status_msg_var.set(msg)
+            if silent:
+                self._append_log("WARN", f"Could not auto-copy outgoing.txt to clipboard: {exc}")
+            else:
+                self.messagebox.showerror("Copy Outgoing", f"Could not copy to clipboard: {exc}")
+            return False
+        prefix = "Auto-copied" if silent else "Copied"
+        msg = f"{prefix} ipc/outgoing.txt to clipboard ({len(text)} chars)."
+        if not silent:
+            self.status_msg_var.set(msg)
         self._append_log("INFO", msg)
+        return True
+
+    def _on_copy_outgoing(self) -> None:
+        self._copy_outgoing_to_clipboard(silent=False)
 
     def _on_manual_capture(self) -> None:
         try:
@@ -3221,8 +3472,12 @@ class NoKeyAgentGUI:
             self._append_log("WARN", err)
             self.messagebox.showwarning("Manual Capture", err)
             return
+        running = bool(getattr(self.controller, "is_running", False))
         msg = f"Manual capture sent ({res['chars']} chars)."
-        if res.get("warn_no_brace"):
+        if not running:
+            msg += " Warning: no active run is currently polling ipc/ahk_event.json. Click Start first."
+            self._append_log("WARN", msg)
+        elif res.get("warn_no_brace"):
             msg += " Warning: no '{' found in copied text."
             self._append_log("WARN", msg)
         else:
@@ -3253,6 +3508,11 @@ class NoKeyAgentGUI:
                     self.status_msg_var.set(message)
                 if state in ("blocked_waiting", "blocked_suspended", "send_wait") or "outgoing.txt" in message.lower():
                     self._refresh_outgoing_tab()
+                if (
+                    bool(self.manual_mode_var.get())
+                    and "manual mode — outgoing.txt ready" in message.lower()
+                ):
+                    self._copy_outgoing_to_clipboard(silent=True)
             elif etype == "log":
                 lvl = evt.get("level", "INFO")
                 msg = evt.get("message", "")
@@ -3354,6 +3614,7 @@ class NoKeyAgentGUI:
                 else:
                     self.status_msg_var.set("Run exited.")
                 self._refresh_health_badge()
+        self._maybe_refresh_outgoing_tab()
         self._poll_job = self.root.after(100, self._poll_queue)
 
     def _poll_bridge_notice(self) -> None:
@@ -4021,15 +4282,21 @@ class NoKeyAgentGUI:
         except Exception:
             return
         badge_txt, bg, fg = format_calibration_badge(cal, health=self._last_health_state)
-        if hasattr(self, "live_cal_badge"):
-            self.live_cal_badge.configure(text=badge_txt, bg=bg, fg=fg)
+        if hasattr(self, "live_cal_badge") and self.live_cal_badge.winfo_exists():
+            try:
+                self.live_cal_badge.configure(text=badge_txt, bg=bg, fg=fg)
+            except self.tk.TclError:
+                pass
         sel_id = self._selected_settings_model_id_resolved()
-        if hasattr(self, "settings_cal_badge"):
+        if hasattr(self, "settings_cal_badge") and self.settings_cal_badge.winfo_exists():
             sel_cal = cal if sel_id == model_id else self.controller.read_calibration_info(sel_id)
             sel_txt, sel_bg, sel_fg = format_calibration_badge(
                 sel_cal, health=self._last_health_state if sel_id == model_id else ""
             )
-            self.settings_cal_badge.configure(text=sel_txt, bg=sel_bg, fg=sel_fg)
+            try:
+                self.settings_cal_badge.configure(text=sel_txt, bg=sel_bg, fg=sel_fg)
+            except self.tk.TclError:
+                pass
 
     def _sync_steps_ui(self) -> None:
         import json
@@ -4424,15 +4691,20 @@ class NoKeyAgentGUI:
             model_frame, text="Apply & Reload Bridge", command=self._on_settings_apply_reload
         )
         self.settings_apply_btn.grid(row=0, column=2, padx=(0, 6))
+        _Tooltip(tk, self.settings_apply_btn, "Set the selected model as active and tell the AHK bridge to reload its config.")
         self.settings_new_model_btn = ttk.Button(
             model_frame, text="New Model...", command=self._on_settings_new_model
         )
         self.settings_new_model_btn.grid(row=0, column=3, padx=(0, 6))
+        _Tooltip(tk, self.settings_new_model_btn, "Create a new model profile entry from scratch or by cloning.")
         self.settings_test_copy_btn = ttk.Button(
             model_frame, text="Test Copy", command=self._on_settings_test_copy
         )
         self.settings_test_copy_btn.grid(row=0, column=4, padx=(0, 6))
-        ttk.Button(model_frame, text="Refresh", command=self._refresh_settings_tab).grid(row=0, column=5)
+        _Tooltip(tk, self.settings_test_copy_btn, "Run the configured copy steps once via AHK to verify what gets copied.")
+        s_ref_btn = ttk.Button(model_frame, text="Refresh", command=self._refresh_settings_tab)
+        s_ref_btn.grid(row=0, column=5)
+        _Tooltip(tk, s_ref_btn, "Reload model profiles and override status from disk.")
 
         status_strip = ttk.Frame(model_frame)
         status_strip.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(6, 0))
@@ -4483,7 +4755,7 @@ class NoKeyAgentGUI:
             width=42,
         )
         stop_cb.grid(row=1, column=1, sticky="w", padx=(0, 12))
-        stop_cb.bind("<<ComboboxSelected>>", lambda _e: self._mark_settings_dirty())
+        stop_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_settings_stop_mode_changed())
         ttk.Label(tpl_frame, text="Send Method:").grid(row=1, column=2, sticky="w", padx=(0, 6))
         send_cb = ttk.Combobox(
             tpl_frame,
@@ -4495,12 +4767,29 @@ class NoKeyAgentGUI:
         send_cb.grid(row=1, column=3, sticky="w")
         send_cb.bind("<<ComboboxSelected>>", lambda _e: self._mark_settings_dirty())
 
+        self._settings_fixed_delay_frame = ttk.Frame(tpl_frame)
+        self._settings_fixed_delay_frame.grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Label(self._settings_fixed_delay_frame, text="Fixed Delay (s):").pack(side=tk.LEFT, padx=(0, 6))
+        delay_entry = ttk.Entry(
+            self._settings_fixed_delay_frame,
+            textvariable=self.settings_fixed_delay_sec_var,
+            width=10,
+        )
+        delay_entry.pack(side=tk.LEFT, padx=(0, 6))
+        delay_entry.bind("<KeyRelease>", lambda _e: self._mark_settings_dirty())
+        ttk.Label(
+            self._settings_fixed_delay_frame,
+            text="(saved to ahk.fixed_delay_ms)",
+            foreground="#666666",
+        ).pack(side=tk.LEFT)
+        self._update_fixed_delay_visibility()
+
         ttk.Checkbutton(
             tpl_frame,
             text="Focus chat input box before executing copy steps",
             variable=self.settings_focus_input_var,
             command=self._mark_settings_dirty,
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         steps_frame = ttk.LabelFrame(
             basic_tab,
@@ -4550,11 +4839,22 @@ class NoKeyAgentGUI:
         self.settings_copy_steps_text.configure(yscrollcommand=steps_scroll.set)
         self.settings_copy_steps_text.grid(row=0, column=0, sticky="ew")
         steps_scroll.grid(row=0, column=1, sticky="ns")
+        json_btns = ttk.Frame(self.settings_json_container)
+        json_btns.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Button(
-            self.settings_json_container,
+            json_btns,
             text="Apply JSON to Visual Steps",
             command=self._on_apply_json_to_steps,
-        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ).pack(side=tk.LEFT)
+        self._make_popout_button(
+            json_btns,
+            key="settings_advanced_json",
+            title="Advanced JSON (Copy Steps)",
+            source_widget=self.settings_copy_steps_text,
+            editable=True,
+            font=("Consolas", 10),
+            width=9,
+        ).pack(side=tk.RIGHT)
 
         settings_btns = ttk.Frame(basic_tab)
         settings_btns.grid(row=3, column=0, sticky="ew", pady=(0, 6))
@@ -4562,10 +4862,12 @@ class NoKeyAgentGUI:
             settings_btns, text="Save Changes", command=self._on_settings_save_override
         )
         self.settings_save_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, self.settings_save_btn, "Save your edits for this model as a local override file.")
         self.settings_reset_btn = ttk.Button(
             settings_btns, text="Reset / Delete Override", command=self._on_settings_reset_override
         )
         self.settings_reset_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, self.settings_reset_btn, "Delete the local override and revert this model back to built-in defaults.")
 
         ttk.Label(
             basic_tab,
@@ -4647,22 +4949,38 @@ class NoKeyAgentGUI:
             ("output_head_chars", "Output Head Chars:"),
             ("output_tail_chars", "Output Tail Chars:"),
         ]
+        self.app_max_turns_label = None
+        self.app_max_turns_entry = None
         for idx, (key, label) in enumerate(lim_fields):
             r, c = divmod(idx, 3)
-            ttk.Label(lim_frame, text=label).grid(
+            lbl = ttk.Label(lim_frame, text=label)
+            lbl.grid(
                 row=r, column=c * 2, sticky="w", padx=(0 if c == 0 else 12, 4), pady=2
             )
-            ttk.Entry(lim_frame, textvariable=self.app_limit_vars[key], width=10).grid(
-                row=r, column=c * 2 + 1, sticky="w", pady=2
-            )
+            ent = ttk.Entry(lim_frame, textvariable=self.app_limit_vars[key], width=10)
+            ent.grid(row=r, column=c * 2 + 1, sticky="w", pady=2)
+            if key == "max_turns":
+                self.app_max_turns_label = lbl
+                self.app_max_turns_entry = ent
+
+        self.app_ignore_max_turns_chk = ttk.Checkbutton(
+            lim_frame,
+            text="Ignore Max Turns",
+            variable=self.app_ignore_max_turns_var,
+            command=self._update_max_turns_enabled,
+        )
+        self.app_ignore_max_turns_chk.grid(row=3, column=4, columnspan=2, sticky="w", padx=(12, 0), pady=2)
+        _Tooltip(tk, self.app_ignore_max_turns_chk, "Bypass the Max Turns limit so runs keep going until finished or stopped manually.")
 
         mem_hist_row = ttk.Frame(lim_frame)
         mem_hist_row.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(6, 0))
-        ttk.Checkbutton(
+        app_mem_chk = ttk.Checkbutton(
             mem_hist_row,
             text="Enable Project Memory by default",
             variable=self.app_use_memory_var,
-        ).pack(side=tk.LEFT, padx=(0, 14))
+        )
+        app_mem_chk.pack(side=tk.LEFT, padx=(0, 14))
+        _Tooltip(tk, app_mem_chk, "Automatically include project memory in the initial prompt for new runs.")
         ttk.Label(mem_hist_row, text="Memory Max Chars:").pack(side=tk.LEFT, padx=(0, 4))
         ttk.Entry(mem_hist_row, textvariable=self.app_memory_max_chars_var, width=8).pack(
             side=tk.LEFT, padx=(0, 14)
@@ -4685,11 +5003,13 @@ class NoKeyAgentGUI:
             ttk.Entry(orch_frame, textvariable=self.app_orch_vars[key], width=9).grid(
                 row=0, column=idx * 2 + 1, sticky="w", pady=2
             )
-        ttk.Checkbutton(
+        orch_exit_chk = ttk.Checkbutton(
             orch_frame,
             text="Auto-exit on finish",
             variable=self.app_orch_auto_exit_var,
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        )
+        orch_exit_chk.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        _Tooltip(tk, orch_exit_chk, "Exit the CLI orchestrator automatically when the model calls finish (CLI mode).")
 
         ahk_frame = ttk.LabelFrame(adv_tab, text="AHK Timing", padding=8)
         ahk_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -4713,11 +5033,13 @@ class NoKeyAgentGUI:
             ttk.Entry(ahk_frame, textvariable=self.app_ahk_vars[key], width=10).grid(
                 row=r, column=c * 2 + 1, sticky="w", pady=2
             )
-        ttk.Checkbutton(
+        ahk_quit_chk = ttk.Checkbutton(
             ahk_frame,
             text="Quit AHK on finish",
             variable=self.app_ahk_quit_on_finish_var,
-        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        )
+        ahk_quit_chk.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        _Tooltip(tk, ahk_quit_chk, "Close the AutoHotkey bridge script when a CLI run finishes.")
 
         enter_frame = ttk.LabelFrame(adv_tab, text="Enter Trigger", padding=8)
         enter_frame.grid(row=2, column=0, sticky="ew", pady=(0, 8))
@@ -4726,11 +5048,13 @@ class NoKeyAgentGUI:
         ttk.Entry(enter_frame, textvariable=self.app_enter_regex_var).grid(
             row=0, column=1, sticky="ew"
         )
-        ttk.Checkbutton(
+        enter_sel_chk = ttk.Checkbutton(
             enter_frame,
             text="Capture selection on Enter",
             variable=self.app_enter_capture_sel_var,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        )
+        enter_sel_chk.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        _Tooltip(tk, enter_sel_chk, "Include any currently highlighted text as context when entering a run.")
 
         paths_frame = ttk.LabelFrame(adv_tab, text="Paths (Read-Only)", padding=8)
         paths_frame.grid(row=3, column=0, sticky="ew")
@@ -4765,14 +5089,17 @@ class NoKeyAgentGUI:
             footer, text="Save Settings", command=self._on_app_settings_save
         )
         self.app_settings_save_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, self.app_settings_save_btn, "Validate and save all Limits, Permissions, and Advanced fields to config/settings.json.")
         self.app_settings_reload_btn = ttk.Button(
             footer, text="Reload from Disk", command=self._on_app_settings_reload
         )
         self.app_settings_reload_btn.pack(side=tk.LEFT, padx=(0, 6))
+        _Tooltip(tk, self.app_settings_reload_btn, "Discard unsaved edits and reload config/settings.json from disk.")
         self.app_settings_reset_btn = ttk.Button(
             footer, text="Reset Settings to Defaults", command=self._on_app_settings_reset
         )
         self.app_settings_reset_btn.pack(side=tk.LEFT)
+        _Tooltip(tk, self.app_settings_reset_btn, "Restore config/settings.json fields back to their default values.")
         ttk.Button(footer, text="Close", command=_close_settings).pack(side=tk.RIGHT)
 
         ttk.Label(
@@ -4830,6 +5157,14 @@ class NoKeyAgentGUI:
             self.settings_stop_mode_var.set(
                 STOP_DETECT_MODE_KEY_TO_LABEL.get(stop_key, STOP_DETECT_MODE_KEY_TO_LABEL["match_idle"])
             )
+            ahk_cfg = self.controller.settings.get("ahk") if isinstance(self.controller.settings.get("ahk"), dict) else {}
+            try:
+                delay_ms = int(ahk_cfg.get("fixed_delay_ms", DEFAULT_EDITABLE_SETTINGS["ahk"]["fixed_delay_ms"]))
+            except (TypeError, ValueError):
+                delay_ms = int(DEFAULT_EDITABLE_SETTINGS["ahk"]["fixed_delay_ms"])
+            delay_sec = delay_ms / 1000.0
+            self.settings_fixed_delay_sec_var.set(f"{delay_sec:g}")
+            self._update_fixed_delay_visibility()
             send_key = str(model.get("send_method", "enter"))
             self.settings_send_method_var.set(
                 SEND_METHOD_KEY_TO_LABEL.get(send_key, SEND_METHOD_KEY_TO_LABEL["enter"])
@@ -4848,6 +5183,25 @@ class NoKeyAgentGUI:
             f"Calibration: {status_txt} ({comp.get('completed_steps', 0)}/{comp.get('total_steps', 2)} steps){missing_txt} | {cal.get('path', '')}"
         )
         self._refresh_calibration_badges()
+
+    def _update_fixed_delay_visibility(self) -> None:
+        if not hasattr(self, "_settings_fixed_delay_frame"):
+            return
+        try:
+            if not self._settings_fixed_delay_frame.winfo_exists():
+                return
+        except self.tk.TclError:
+            return
+        stop_label = self.settings_stop_mode_var.get().strip()
+        stop_key = STOP_DETECT_MODE_LABEL_TO_KEY.get(stop_label, "match_idle")
+        if stop_key == "fixed_delay":
+            self._settings_fixed_delay_frame.grid()
+        else:
+            self._settings_fixed_delay_frame.grid_remove()
+
+    def _on_settings_stop_mode_changed(self) -> None:
+        self._update_fixed_delay_visibility()
+        self._mark_settings_dirty()
 
     def _on_settings_model_changed(self) -> None:
         chosen = self._selected_settings_model_id_resolved()
@@ -4882,7 +5236,31 @@ class NoKeyAgentGUI:
         base_model["display_name"] = self.settings_display_name_var.get().strip() or model_id
         base_model["chat_window_title_hint"] = self.settings_title_hint_var.get().strip()
         stop_label = self.settings_stop_mode_var.get().strip()
-        base_model["stop_detect_mode"] = STOP_DETECT_MODE_LABEL_TO_KEY.get(stop_label, "match_idle")
+        stop_key = STOP_DETECT_MODE_LABEL_TO_KEY.get(stop_label, "match_idle")
+        base_model["stop_detect_mode"] = stop_key
+        if stop_key == "fixed_delay":
+            raw_delay = self.settings_fixed_delay_sec_var.get().strip()
+            try:
+                delay_sec = float(raw_delay)
+                if delay_sec < 0:
+                    raise ValueError("Delay must be >= 0 seconds.")
+                delay_ms = int(round(delay_sec * 1000))
+            except Exception as exc:
+                self.messagebox.showerror("Invalid Fixed Delay", f"Fixed Delay (s) must be a non-negative number: {exc}")
+                return
+            try:
+                updated_settings = dict(self.controller.settings)
+                ahk_section = dict(updated_settings.get("ahk") or {})
+                ahk_section["fixed_delay_ms"] = delay_ms
+                updated_settings["ahk"] = ahk_section
+                settings_path = self.controller.repo_root / "config" / "settings.json"
+                save_settings_atomic(settings_path, updated_settings)
+                self.controller.settings = updated_settings
+                if "fixed_delay_ms" in self.app_ahk_vars:
+                    self.app_ahk_vars["fixed_delay_ms"].set(str(delay_ms))
+            except Exception as exc:
+                self.messagebox.showerror("Save Fixed Delay Failed", str(exc))
+                return
         send_label = self.settings_send_method_var.get().strip()
         base_model["send_method"] = SEND_METHOD_LABEL_TO_KEY.get(send_label, "enter")
         base_model["focus_input_before_copy"] = bool(self.settings_focus_input_var.get())
@@ -4982,7 +5360,11 @@ class NoKeyAgentGUI:
 
         lim = src.get("limits") if isinstance(src.get("limits"), dict) else {}
         for key, default_val in DEFAULT_EDITABLE_SETTINGS["limits"].items():
+            if key == "ignore_max_turns":
+                continue
             self.app_limit_vars[key].set(str(lim.get(key, default_val)))
+        self.app_ignore_max_turns_var.set(bool(lim.get("ignore_max_turns", False)))
+        self._update_max_turns_enabled()
 
         mem = src.get("memory") if isinstance(src.get("memory"), dict) else {}
         self.app_use_memory_var.set(bool(mem.get("use_memory", False)))
@@ -5015,6 +5397,14 @@ class NoKeyAgentGUI:
         for key, var in self.app_paths_vars.items():
             var.set(str(paths.get(key, "")))
 
+    def _update_max_turns_enabled(self) -> None:
+        disabled = bool(self.app_ignore_max_turns_var.get())
+        state = self.tk.DISABLED if disabled else self.tk.NORMAL
+        if getattr(self, "app_max_turns_entry", None) is not None:
+            self.app_max_turns_entry.configure(state=state)
+        if getattr(self, "app_max_turns_label", None) is not None:
+            self.app_max_turns_label.configure(state=state)
+
     def _collect_app_settings_form(self) -> dict[str, Any]:
         return {
             "permissions": {
@@ -5023,7 +5413,10 @@ class NoKeyAgentGUI:
                     tool: var.get().strip() for tool, var in self.app_perm_override_vars.items()
                 },
             },
-            "limits": {k: v.get() for k, v in self.app_limit_vars.items()},
+            "limits": {
+                **{k: v.get() for k, v in self.app_limit_vars.items()},
+                "ignore_max_turns": bool(self.app_ignore_max_turns_var.get()),
+            },
             "memory": {
                 "use_memory": bool(self.app_use_memory_var.get()),
                 "max_chars": self.app_memory_max_chars_var.get(),
@@ -5419,6 +5812,14 @@ class NoKeyAgentGUI:
                 pass
             self._settings_win = None
             self._settings_notebook = None
+        for entry in list(self._popout_windows.values()):
+            win = entry.get("win")
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+        self._popout_windows.clear()
         if self._active_modal is not None:
             self._active_modal.close_silently()
             self._active_modal = None
@@ -5427,6 +5828,152 @@ class NoKeyAgentGUI:
             self.root.destroy()
         except Exception:
             pass
+
+    def _make_popout_button(
+        self,
+        parent: Any,
+        *,
+        key: str,
+        title: str,
+        source_widget: Any,
+        editable: bool = False,
+        font: tuple[str, int] = ("Consolas", 10),
+        text: str = "Pop Out",
+        width: int | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "text": text,
+            "command": lambda: self._open_text_popout(
+                key=key,
+                title=title,
+                source_widget=source_widget,
+                editable=editable,
+                font=font,
+            ),
+        }
+        if width is not None:
+            kwargs["width"] = width
+        return self.ttk.Button(parent, **kwargs)
+
+    def _open_text_popout(
+        self,
+        *,
+        key: str,
+        title: str,
+        source_widget: Any,
+        editable: bool = False,
+        font: tuple[str, int] = ("Consolas", 10),
+    ) -> None:
+        tk = self.tk
+        ttk = self.ttk
+        existing = self._popout_windows.get(key)
+        if existing is not None:
+            win = existing.get("win")
+            if win is not None:
+                try:
+                    if win.winfo_exists():
+                        if not editable:
+                            self._refresh_text_popout(key)
+                        win.deiconify()
+                        win.lift()
+                        win.focus_force()
+                        return
+                except tk.TclError:
+                    pass
+            self._popout_windows.pop(key, None)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"{title} — NoKeyAgent")
+        win.geometry("820x560")
+        win.minsize(480, 300)
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(0, weight=1)
+
+        body = ttk.Frame(win, padding=8)
+        body.grid(row=0, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        pop_text = tk.Text(body, wrap=tk.WORD, font=font)
+        pop_scroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=pop_text.yview)
+        pop_text.configure(yscrollcommand=pop_scroll.set)
+        pop_text.grid(row=0, column=0, sticky="nsew")
+        pop_scroll.grid(row=0, column=1, sticky="ns")
+
+        def _sync_from_source() -> None:
+            try:
+                if not pop_text.winfo_exists() or not source_widget.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            content = source_widget.get("1.0", "end-1c")
+            yview = pop_text.yview()
+            at_bottom = yview[1] >= 0.99
+            pop_text.configure(state=tk.NORMAL)
+            pop_text.delete("1.0", tk.END)
+            pop_text.insert("1.0", content)
+            if not editable:
+                pop_text.configure(state=tk.DISABLED)
+                if at_bottom:
+                    pop_text.see(tk.END)
+
+        def _sync_to_source(_event: Any = None) -> None:
+            if not editable:
+                return
+            try:
+                if not pop_text.winfo_exists() or not source_widget.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            content = pop_text.get("1.0", "end-1c")
+            source_widget.delete("1.0", tk.END)
+            source_widget.insert("1.0", content)
+            if source_widget is getattr(self, "memory_text", None):
+                source_widget.edit_modified(True)
+                self._on_memory_modified()
+
+        def _copy_all() -> None:
+            try:
+                data = pop_text.get("1.0", "end-1c")
+                win.clipboard_clear()
+                win.clipboard_append(data)
+                self.status_msg_var.set(f"Copied {title} to clipboard.")
+            except Exception:
+                pass
+
+        _sync_from_source()
+        if editable:
+            pop_text.bind("<KeyRelease>", _sync_to_source)
+
+        btns = ttk.Frame(body)
+        btns.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(btns, text="Copy All", command=_copy_all).pack(side=tk.LEFT, padx=(0, 6))
+        if editable:
+            ttk.Button(btns, text="Pull from Main", command=_sync_from_source).pack(side=tk.LEFT, padx=(0, 6))
+            ttk.Button(btns, text="Apply to Main", command=_sync_to_source).pack(side=tk.LEFT, padx=(0, 6))
+        else:
+            ttk.Button(btns, text="Refresh", command=_sync_from_source).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Close", command=lambda: _on_pop_close()).pack(side=tk.RIGHT)
+
+        def _on_pop_close() -> None:
+            if editable:
+                _sync_to_source()
+            self._popout_windows.pop(key, None)
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _on_pop_close)
+        self._popout_windows[key] = {"win": win, "sync": _sync_from_source, "editable": editable}
+
+    def _refresh_text_popout(self, key: str) -> None:
+        entry = self._popout_windows.get(key)
+        if entry is None:
+            return
+        sync_fn = entry.get("sync")
+        if callable(sync_fn):
+            sync_fn()
 
     def mainloop(self) -> None:
         self.root.mainloop()

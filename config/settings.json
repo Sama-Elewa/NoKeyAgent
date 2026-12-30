@@ -8,6 +8,7 @@
   },
   "limits": {
     "max_turns": 25,
+    "ignore_max_turns": false,
     "max_consecutive_errors": 3,
     "default_command_timeout_sec": 30,
     "max_command_timeout_sec": 120,

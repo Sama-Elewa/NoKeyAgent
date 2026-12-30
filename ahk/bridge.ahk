@@ -110,6 +110,7 @@ global gConsecFailures := 0
 global gLastHealthCheck := 0
 global gGuiMode := false
 global gSuppressTooltips := false
+global gRuntimeConfigMtime := ""
 global gNoticeSeq := 0
 global gLastNoticeId := 0
 global gLastNoticeText := ""
@@ -378,11 +379,28 @@ ShowStartupTip() {
 ; ============================================================
 ; STATUS POLLER
 ; ============================================================
+CheckRuntimeConfigReload() {
+    global RUNTIME_CONFIG_PATH, gRuntimeConfigMtime, gGuiMode, gSuppressTooltips
+    if !FileExist(RUNTIME_CONFIG_PATH)
+        return
+    try {
+        mt := FileGetTime(RUNTIME_CONFIG_PATH, "M")
+    } catch {
+        return
+    }
+    if (mt != "" && mt != gRuntimeConfigMtime) {
+        LoadConfig()
+        if (gSuppressTooltips || gGuiMode)
+            ToolTip()
+    }
+}
+
 PollStatus() {
     global gBusy, gLastCmdId, gLastState, gLastTurn, gCfg, gLastHealthCheck, STATUS_PATH
     global gCalStep, gCalData, gConsecFailures, gActiveModelId, gCopyStepsSummary
     if (gBusy)
         return
+    CheckRuntimeConfigReload()
     if (A_TickCount - gLastHealthCheck >= 2000) {
         gLastHealthCheck := A_TickCount
         RefreshHealth(false)
@@ -451,11 +469,12 @@ PollStatus() {
         return
     }
 
-    if (cmd = "send_and_capture") {
+    if (cmd = "send_and_capture" || cmd = "send_only") {
+        skipCopy := (cmd = "send_only")
         gBusy := true
         SetTimer(PollStatus, 0)
         try {
-            HandleSendAndCapture(cmdId, st.Get("state", "process"), Integer(st.Get("turn", 0)))
+            HandleSendAndCapture(cmdId, st.Get("state", "process"), Integer(st.Get("turn", 0)), skipCopy)
         } finally {
             gBusy := false
             gLastHealthCheck := A_TickCount
@@ -542,7 +561,7 @@ HandleTestCopy(cmdId, stateName, turnNum) {
     }
 }
 
-HandleSendAndCapture(cmdId, stateName, turnNum) {
+HandleSendAndCapture(cmdId, stateName, turnNum, skipCopy := false) {
     global gCfg, gCancelCapture, OUTGOING_PATH, INCOMING_PATH, gHealth, gHealthDetail, gConsecFailures, gProfileError
     gCancelCapture := false
 
@@ -620,6 +639,14 @@ HandleSendAndCapture(cmdId, stateName, turnNum) {
             Sleep(300)
             Send("{Enter}")
 		}
+
+        if (skipCopy) {
+            gConsecFailures := 0
+            gHealth := "ready"
+            gHealthDetail := "Turn " . turnNum . ": sent outgoing.txt (Manual Mode). Waiting for manual copy + Ctrl+Alt+M."
+            WriteAhkStatus(stateName, turnNum, "send_done", cmdId, "Sent outgoing.txt (Manual Mode).", "ready", gHealthDetail)
+            return
+        }
 
         if !WaitForGenerationDone(targetHwnd) {
             if (!gCancelCapture)
@@ -983,6 +1010,7 @@ ColorMatches(hexA, hexB, tol) {
 
 RefreshHealth(forceWrite := false) {
     global gCfg, gHealth, gHealthDetail, gConsecFailures, gProfileError, gBusy, gLastCmdId, gLastState, gLastTurn
+    static shownHealthTips := Map()
     if (gBusy)
         return
     threshold := Max(1, Integer(gCfg.Get("needs_attention_failures", 2)))
@@ -1015,8 +1043,12 @@ RefreshHealth(forceWrite := false) {
     gHealthDetail := newDetail
     if (forceWrite || stateChanged) {
         WriteAhkStatus(gLastState, gLastTurn, "health", gLastCmdId, newDetail, newHealth, newDetail)
-        if (!forceWrite && stateChanged && (newHealth = "window_missing" || newHealth = "uncalibrated" || newHealth = "needs_attention"))
-            ShowTip("Bridge health [" . newHealth . "]: " . newDetail, 4500)
+        if (!forceWrite && stateChanged && (newHealth = "window_missing" || newHealth = "uncalibrated" || newHealth = "needs_attention")) {
+            if (!shownHealthTips.Has(newHealth)) {
+                shownHealthTips[newHealth] := true
+                ShowTip("Bridge health [" . newHealth . "]: " . newDetail, 4500)
+            }
+        }
     }
 }
 
@@ -1332,6 +1364,9 @@ LoadConfig() {
                     gSuppressTooltips := BooleanVal(rt["suppress_tooltips"])
                 else
                     gSuppressTooltips := gGuiMode
+                try gRuntimeConfigMtime := FileGetTime(RUNTIME_CONFIG_PATH, "M")
+                if (gSuppressTooltips || gGuiMode)
+                    ToolTip()
                 if rt.Has("ahk") && rt["ahk"] is Map {
                     for k, v in rt["ahk"]
                         gCfg[k] := v

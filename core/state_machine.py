@@ -714,10 +714,10 @@ class AgentStateMachine:
             self.log("INFO", f"Stop requested before send/capture: {reason}")
             return False, "stopped", State.EXIT
         self._export_runtime_config()
-        if self.manual_mode and not self._is_chat_input_calibrated():
+        if self.manual_mode:
             wait_msg = (
-                f"Turn {self.session['turn']}: Manual Mode — outgoing.txt ready. "
-                "Copy ipc\\outgoing.txt to your chat, then copy the reply and press Ctrl+Alt+M (or click Manual Capture)."
+                f"Turn {self.session['turn']}: Manual Mode — outgoing.txt ready (auto-copied to clipboard). "
+                "Paste it into your chat, then copy the reply and press Ctrl+Alt+M (or click Manual Capture)."
             )
             self._pending_question = wait_msg
             self._waiting_reason = "manual_mode_outgoing_ready"
@@ -731,8 +731,9 @@ class AgentStateMachine:
             )
             return False, "manual_mode_outgoing_ready", State.BLOCKED_WAITING
         busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
+        send_cmd = "send_and_capture"
         cmd_id = self._write_status(
-            command="send_and_capture",
+            command=send_cmd,
             message=busy_detail,
             bump_id=True,
             health="busy",
@@ -754,10 +755,12 @@ class AgentStateMachine:
                     return False, "interrupted", override
                 if evt.get("event") == "manual_capture":
                     if self._has_nonempty_incoming():
+                        raw_len = len(safe_read_text(self.incoming_path)) if self.incoming_path.exists() else 0
                         self._record_capture_success("Manual capture succeeded.")
-                        self.log("INFO", "Manual capture event received while waiting -> process.")
+                        self.log("INFO", f"manual_capture received (state={self.state.value}, chars={raw_len}) -> process.")
                         return True, "manual", None
                     err = "Manual capture fired, but ipc\\incoming.json is empty."
+                    self.log("WARN", err)
                     self._record_capture_failure(err)
                     return False, err, None
 
@@ -768,6 +771,16 @@ class AgentStateMachine:
 
             if isinstance(st, dict) and st.get("source") == "ahk" and int(st.get("command_id", -1)) == cmd_id:
                 cmd = st.get("command")
+                if cmd == "send_done":
+                    wait_msg = (
+                        f"Turn {self.session['turn']}: Sent outgoing.txt (auto-copy skipped in Manual Mode). "
+                        "Manually copy the reply, then press Ctrl+Alt+M (or click Manual Capture) to continue."
+                    )
+                    self._pending_question = wait_msg
+                    self._waiting_reason = "manual_mode_outgoing_ready"
+                    self._record_capture_success("Sent outgoing.txt. Waiting for manual copy + Ctrl+Alt+M (Manual Mode).")
+                    self.log("INFO", "Manual Mode: sent outgoing.txt (no auto-copy) -> waiting for manual copy + Ctrl+Alt+M.")
+                    return False, "manual_mode_outgoing_ready", State.BLOCKED_WAITING
                 if cmd == "capture_done":
                     if self.manual_mode:
                         wait_msg = (
@@ -995,7 +1008,7 @@ class AgentStateMachine:
 
             self._reset_errors()
             self._last_block_reason = ""
-            if int(self.session.get("turn", 0)) >= max_turns:
+            if not bool(self.limits.get("ignore_max_turns", False)) and int(self.session.get("turn", 0)) >= max_turns:
                 msg = f"Reached max_turns ({max_turns}) at plan approval. Inspect outputs before continuing."
                 self._last_block_reason = msg
                 self.log("WARN", msg)
@@ -1105,7 +1118,7 @@ class AgentStateMachine:
 
         self._reset_errors()
         self._last_block_reason = ""
-        if int(self.session.get("turn", 0)) >= max_turns:
+        if not bool(self.limits.get("ignore_max_turns", False)) and int(self.session.get("turn", 0)) >= max_turns:
             msg = f"Reached max_turns ({max_turns}) at plan approval. Inspect outputs before continuing."
             self._last_block_reason = msg
             self.log("WARN", msg)
@@ -1266,13 +1279,14 @@ class AgentStateMachine:
             if not self._has_nonempty_incoming():
                 self.log("WARN", "Manual capture ignored in enter: ipc\\incoming.json is empty.")
                 return State.ENTER
+            raw_len = len(safe_read_text(self.incoming_path)) if self.incoming_path.exists() else 0
             self._reset_errors()
             self._last_block_reason = ""
             self._record_capture_success("Manual capture succeeded.")
             self._mark_first_run_done()
             self.session["turn"] = max(1, int(self.session.get("turn", 0)))
             self._save_session()
-            self.log("INFO", "Manual capture received from enter -> process.")
+            self.log("INFO", f"manual_capture received (state=enter, chars={raw_len}) -> process.")
             return State.PROCESS
 
         self.session["enter_context"] = {
@@ -1338,10 +1352,11 @@ class AgentStateMachine:
 
     def _do_process(self) -> State:
         max_turns = int(self.limits.get("max_turns", 25))
+        ignore_max_turns = bool(self.limits.get("ignore_max_turns", False))
         max_consec = int(self.limits.get("max_consecutive_errors", 3))
         max_calls = int(self.limits.get("max_tool_calls_per_turn", 20))
 
-        if int(self.session.get("turn", 0)) > max_turns:
+        if not ignore_max_turns and int(self.session.get("turn", 0)) > max_turns:
             msg = f"Circuit breaker: exceeded max_turns ({max_turns})."
             self._last_block_reason = msg
             self.log("WARN", msg)
@@ -1368,7 +1383,7 @@ class AgentStateMachine:
                     ),
                 )
                 return State.BLOCKED_SUSPENDED
-            if int(self.session.get("turn", 0)) >= max_turns:
+            if not ignore_max_turns and int(self.session.get("turn", 0)) >= max_turns:
                 msg = f"Reached max_turns ({max_turns}) on protocol error retry."
                 self._last_block_reason = msg
                 self.log("WARN", msg)
@@ -1388,6 +1403,8 @@ class AgentStateMachine:
 
         if thought:
             self.log("INFO", f"Model thought: {thought}")
+        tool_names = ", ".join(str(c.get("tool", "?")) for c in calls)
+        self.log("INFO", f"Incoming parsed: {len(calls)} tool call(s) [{tool_names}]")
         self.log("INFO", f"Executing {len(calls)} tool call(s)...")
 
         try:
@@ -1483,7 +1500,7 @@ class AgentStateMachine:
             self._reset_errors()
 
         # Check turn ceiling before issuing the next request
-        if int(self.session.get("turn", 0)) >= max_turns:
+        if not ignore_max_turns and int(self.session.get("turn", 0)) >= max_turns:
             msg = f"Reached max_turns ({max_turns}) after executing batch. Inspect outputs before continuing."
             self._last_block_reason = msg
             self.log("WARN", msg)
@@ -1516,8 +1533,9 @@ class AgentStateMachine:
 
         if evt.get("event") == "manual_capture":
             if not self._has_nonempty_incoming():
-                self.log("WARN", "Manual capture ignored: ipc\\incoming.json is empty.")
+                self.log("WARN", "Manual capture ignored in blocked waiting: ipc\\incoming.json is empty.")
                 return State.BLOCKED_WAITING
+            raw_len = len(safe_read_text(self.incoming_path)) if self.incoming_path.exists() else 0
             waiting_reason = getattr(self, "_waiting_reason", "")
             self._waiting_reason = ""
             self._reset_errors()
@@ -1527,7 +1545,7 @@ class AgentStateMachine:
             if waiting_reason not in ("manual_mode_post_copy", "manual_mode_outgoing_ready"):
                 self.session["turn"] = int(self.session.get("turn", 0)) + 1
             self._save_session()
-            self.log("INFO", "Manual capture received from blocked waiting -> process.")
+            self.log("INFO", f"manual_capture received (state=blocked waiting, chars={raw_len}) -> process.")
             return State.PROCESS
 
         if not self.outgoing_path.exists() or not safe_read_text(self.outgoing_path).strip():
@@ -1570,11 +1588,12 @@ class AgentStateMachine:
                 self._last_block_reason = "Manual capture fired with empty ipc\\incoming.json."
                 self.log("WARN", self._last_block_reason)
                 return State.BLOCKED_SUSPENDED
+            raw_len = len(safe_read_text(self.incoming_path)) if self.incoming_path.exists() else 0
             self._record_capture_success("Manual capture succeeded.")
             self._mark_first_run_done()
             self.session["turn"] = max(1, int(self.session.get("turn", 0)))
             self._save_session()
-            self.log("INFO", "Manual capture received from blocked suspended -> process.")
+            self.log("INFO", f"manual_capture received (state=blocked suspended, chars={raw_len}) -> process.")
             return State.PROCESS
 
         outgoing = safe_read_text(self.outgoing_path).strip() if self.outgoing_path.exists() else ""
