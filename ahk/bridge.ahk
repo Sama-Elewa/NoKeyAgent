@@ -219,7 +219,7 @@ OnCalibrateHotkey(*) {
             prefix
             . "Step 1/" . totalSteps . " saved (Chat Input: " . cx . "," . cy . " | hwnd " . hoverHwnd . ").`n"
             . "Step 2/" . totalSteps . ": Ensure model is IDLE, hover over the Stop/Send pixel, and press Ctrl+Alt+C.",
-            0,
+            Integer(gCfg.Get("calibration_tip_ms", 20)),
             true
         )
         return
@@ -244,7 +244,7 @@ OnCalibrateHotkey(*) {
         ShowTip(
             "Step 2/" . totalSteps . " saved (Stop/Send: " . cx . "," . cy . " | " . col . ").`n"
             . "Step 3/" . totalSteps . ": Hover over `"" . nextStep["label"] . "`" and press Ctrl+Alt+C",
-            0,
+            Integer(gCfg.Get("calibration_tip_ms", 20)),
             true
         )
         return
@@ -274,7 +274,7 @@ OnCalibrateHotkey(*) {
         ShowTip(
             "Step " . stepNum . "/" . totalSteps . " saved (" . slbl . ": " . cx . "," . cy . ").`n"
             . "Step " . nextNum . "/" . totalSteps . ": Hover over `"" . nextStep["label"] . "`" and press Ctrl+Alt+C",
-            0,
+            Integer(gCfg.Get("calibration_tip_ms", 20)),
             true
         )
         return
@@ -1329,6 +1329,7 @@ LoadConfig() {
         "start_appear_timeout_ms", 10000,
         "response_timeout_ms", 180000,
         "fixed_delay_ms", 5000,
+        "calibration_tip_ms", 20,
         "post_stop_delay_ms", 250,
         "copy_btn_x", 0,
         "copy_btn_y", 0,

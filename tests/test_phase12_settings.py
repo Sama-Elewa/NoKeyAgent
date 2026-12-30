@@ -221,6 +221,28 @@ class TestPhase12RuntimeExportAndFixedDelay(unittest.TestCase):
         updated = build_settings_update({}, form)
         self.assertEqual(updated["ahk"]["fixed_delay_ms"], 7500)
 
+    def test_calibration_tip_ms_defaults_and_round_trips(self) -> None:
+        from core.profiles import export_runtime_config
+
+        self.assertEqual(DEFAULT_AHK_CONFIG["calibration_tip_ms"], 20)
+        self.assertEqual(DEFAULT_EDITABLE_SETTINGS["ahk"]["calibration_tip_ms"], 20)
+        form = _valid_form_values()
+        form["ahk"]["calibration_tip_ms"] = "250"
+        updated = build_settings_update({}, form)
+        self.assertEqual(updated["ahk"]["calibration_tip_ms"], 250)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(parents=True)
+            out_path = export_runtime_config(
+                {"profile": "gemini", "ahk": {"calibration_tip_ms": 20}},
+                REPO_ROOT,
+                state_dir=state_dir,
+                gui_mode=True,
+                suppress_tooltips=True,
+            )
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["ahk"]["calibration_tip_ms"], 20)
+
     def test_export_runtime_config_includes_gui_mode_and_suppress_tooltips(self) -> None:
         from core.profiles import export_runtime_config
 

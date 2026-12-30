@@ -84,6 +84,7 @@ DEFAULT_AHK_CONFIG: dict[str, Any] = {
     "start_appear_timeout_ms": 10000,
     "response_timeout_ms": 180000,
     "fixed_delay_ms": 5000,
+    "calibration_tip_ms": 20,
     "post_stop_delay_ms": 250,
     "copy_btn_x": 0,
     "copy_btn_y": 0,

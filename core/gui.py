@@ -364,6 +364,7 @@ DEFAULT_EDITABLE_SETTINGS: dict[str, Any] = {
         "start_appear_timeout_ms": 10000,
         "response_timeout_ms": 180000,
         "fixed_delay_ms": 5000,
+        "calibration_tip_ms": 20,
         "post_stop_delay_ms": 250,
         "copy_retries": 3,
         "clip_wait_sec": 3.0,
@@ -507,6 +508,7 @@ def build_settings_update(base_settings: dict[str, Any], form_values: dict[str, 
     ahk_out["start_appear_timeout_ms"] = _parse_int_field(ahk_in.get("start_appear_timeout_ms"), "Start Appear Timeout (ms)", min_value=1)
     ahk_out["response_timeout_ms"] = _parse_int_field(ahk_in.get("response_timeout_ms"), "Response Timeout (ms)", min_value=1)
     ahk_out["fixed_delay_ms"] = _parse_int_field(ahk_in.get("fixed_delay_ms", 5000), "Fixed Delay (ms)", min_value=0)
+    ahk_out["calibration_tip_ms"] = _parse_int_field(ahk_in.get("calibration_tip_ms", 20), "Calibration Tip (ms)", min_value=0)
     ahk_out["post_stop_delay_ms"] = _parse_int_field(ahk_in.get("post_stop_delay_ms"), "Post-Stop Delay (ms)", min_value=0)
     ahk_out["copy_retries"] = _parse_int_field(ahk_in.get("copy_retries"), "Copy Retries", min_value=1)
     ahk_out["clip_wait_sec"] = _parse_float_field(ahk_in.get("clip_wait_sec"), "Clipboard Wait (sec)", min_value=0.1)
@@ -5098,6 +5100,7 @@ class NoKeyAgentGUI:
             ("clip_wait_sec", "Clipboard Wait (s):"),
             ("paste_settle_ms", "Paste Settle (ms):"),
             ("click_settle_ms", "Click Settle (ms):"),
+            ("calibration_tip_ms", "Calibration Tip (ms):"),
         ]
         for idx, (key, label) in enumerate(ahk_fields):
             r, c = divmod(idx, 3)
