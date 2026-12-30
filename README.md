@@ -252,7 +252,9 @@ All paths default to relative values resolved against the repository root (`"."`
     "poll_interval_ms": 250,
     "capture_timeout_sec": 240,
     "needs_attention_failures": 2,
-    "auto_exit_on_finish": true
+    "auto_exit_on_finish": true,
+    "semi_manual": false,
+    "semi_manual_action": "paste_only"
   },
   "profile": "gemini_firefox",
   "ahk": {
@@ -368,7 +370,7 @@ Start the desktop control window alongside the AutoHotkey bridge:
 launch_agent.bat --gui
 ```
 
-The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, **`Start`**, **`Stop`**, **`Manual Capture`**, **`Copy Outgoing`**, **`Reset Turns`**, **`Clear Task.txt`**, and an unchecked-by-default **`Manual Mode`** checkbox. Key controls across the main window, queue, quick actions bar, and **Settings** dialog include short delayed hover tooltips explaining what each option does. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume). Clicking **`Manual Capture`** (the GUI equivalent of **`Ctrl+Alt+M`**) stays enabled while running: it reads your clipboard, writes it to `ipc\incoming.json`, and emits `manual_capture` to `ipc\ahk_event.json` (warning if no `{` is found). When **`Manual Mode`** is checked, `ipc\outgoing.txt` is automatically copied to your clipboard when ready and each step pauses until you paste it into your chat, copy the reply, and press **`Ctrl+Alt+M`** or click **`Manual Capture`** to continue.
+The top **Setup** strip and task box provide Workspace (`Browse...`, `Default`), health badge, `Workflow` (`Ask`, `Plan`, or `Do`), `Permissions` (`auto`, `guarded`, `read_only`), optional `Skill`, task text, **`Start`**, **`Stop`**, **`Manual Capture`**, **`Copy Outgoing`**, **`Reset Turns`**, **`Clear Task.txt`**, and an unchecked-by-default **`Manual Mode`** checkbox. Key controls across the main window, queue, quick actions bar, and **Settings** dialog include short delayed hover tooltips explaining what each option does. Clicking **`Start`** automatically writes `ipc\ahk_event.json` (`trigger`) when the active model is calibrated (use **`Ctrl+Alt+S`** as manual trigger/resume). Clicking **`Manual Capture`** (the GUI equivalent of **`Ctrl+Alt+M`**) works both while running and from idle: it caches and validates your clipboard first, and if no run is active it cold-starts one directly into `process` (`auto_trigger=False`, without triggering the chat window paste/send/copy cycle) before writing `ipc\incoming.json` and emitting `manual_capture` to `ipc\ahk_event.json` (warning if no `{` is found). When **`Manual Mode`** is checked, `ipc\outgoing.txt` is automatically copied to your clipboard when ready and each step pauses until you paste it into your chat, copy the reply, and press **`Ctrl+Alt+M`** or click **`Manual Capture`** to continue. If **`Semi-manual mode (when calibrated)`** is enabled in **Settings -> Advanced -> Orchestrator** and the active model is calibrated, AHK automates the selected action (`paste_only`, `paste_and_send`, or `full_cycle`), falling back to full Manual Mode if uncalibrated.
 
 A top menu bar provides **`File`** (`Open Outgoing File`, `Open Logs`, `Exit`), **`Settings`** (`Open Settings...`, `Calibrate Target Window...`), and **`Tools`** (`Undo Last Run`, `History`, `Run Doctor`). The main window is organized into **4 tabs**:
 
@@ -382,7 +384,7 @@ A top menu bar provides **`File`** (`Open Outgoing File`, `Open Logs`, `Exit`), 
 
 Opening **`Settings -> Open Settings...`** launches a singleton non-modal **`NoKeyAgent Settings`** dialog with two scrollable tabs:
 - **`Basic`:** **Model & Navigation** (active model selector, **`Apply & Reload Bridge`**, **`New Model...`**, **`Test Copy`**, **`Refresh`**, **`Focus chat input box before executing copy steps`**, template fields, visual **`Copy Steps Pipeline`** builder, **`How to Find Copy Steps...`**, **`Advanced JSON`** toggle, **`Save Changes`**, **`Reset / Delete Override`**; **`Test Copy`** sends `test_copy` to AHK and previews up to **300 chars** in the GUI / **400 chars** from AHK while restoring the prior clipboard unless cancelled), **Permissions & Safety** (preset and per-tool overrides), and **Limits & Memory** (turn/error/tool/timeout/read/output limits, default Project Memory toggle, Memory Max Chars, and History Max Runs Kept).
-- **`Advanced`:** **Orchestrator**, **AHK Timing** (including cancelable `fixed_delay_ms` for `fixed_delay` stop detection and `quit_ahk_on_finish`), **Enter Trigger**, and read-only `paths.*` display.
+- **`Advanced`:** **Orchestrator** (including **Semi-manual mode (when calibrated)** and its `Action` dropdown: `paste_only`, `paste_and_send`, `full_cycle`), **AHK Timing** (including cancelable `fixed_delay_ms` for `fixed_delay` stop detection and `quit_ahk_on_finish`), **Enter Trigger**, and read-only `paths.*` display.
 - **Shared Footer (`config\settings.json`):** **`Save Settings`**, **`Reload from Disk`**, **`Reset Settings to Defaults`**, and **`Close`**.
 
 Bottom **Quick Actions** bar: **`Undo Last Run`**, **`History`**, **`Open Logs`**, **`Run Doctor`**, and **`Calibrate...`**.
@@ -436,7 +438,7 @@ Newly created files are tracked in `manifest.json` and deleted during undo only 
 Other top-level sections:
 
 - **`enter`:** `keyword_regex`, `capture_selection`.
-- **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `needs_attention_failures`, `auto_exit_on_finish`.
+- **`orchestrator`:** `poll_interval_ms`, `capture_timeout_sec`, `needs_attention_failures`, `auto_exit_on_finish`, `semi_manual` (default `false`), `semi_manual_action` (`paste_only`, `paste_and_send`, or `full_cycle`; default `paste_only`).
 - **`limits`:** `max_turns`, `max_consecutive_errors`, `max_tool_calls_per_turn`, command timeouts, stdout/stderr truncation limits, `max_file_read_lines`, `max_list_dir_entries`, `max_list_dir_depth`.
 
 ## Troubleshooting
