@@ -714,24 +714,42 @@ class AgentStateMachine:
             self.log("INFO", f"Stop requested before send/capture: {reason}")
             return False, "stopped", State.EXIT
         self._export_runtime_config()
-        if self.manual_mode:
-            wait_msg = (
-                f"Turn {self.session['turn']}: Manual Mode — outgoing.txt ready (auto-copied to clipboard). "
-                "Paste it into your chat, then copy the reply and press Ctrl+Alt+M (or click Manual Capture)."
-            )
-            self._pending_question = wait_msg
-            self._waiting_reason = "manual_mode_outgoing_ready"
-            self.log("INFO", wait_msg)
-            self._write_status(
-                command="notify",
-                message=wait_msg,
-                bump_id=True,
-                health="ready",
-                health_detail=wait_msg,
-            )
-            return False, "manual_mode_outgoing_ready", State.BLOCKED_WAITING
-        busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
         send_cmd = "send_and_capture"
+        if self.manual_mode:
+            semi_enabled = bool(self.orch.get("semi_manual", False))
+            semi_action = str(self.orch.get("semi_manual_action", "paste_only")).strip().lower()
+            action_to_cmd = {
+                "paste_only": "paste_only",
+                "paste_and_send": "send_only",
+                "full_cycle": "send_and_capture",
+            }
+            if semi_enabled and semi_action in action_to_cmd:
+                cal_status, cal_detail = self._compute_initial_health()
+                if cal_status == "ready":
+                    send_cmd = action_to_cmd[semi_action]
+                    self.log("INFO", f"Semi-manual Mode active ({semi_action}) -> dispatching '{send_cmd}'.")
+                else:
+                    self.log("WARN", f"Semi-manual Mode requested ({semi_action}) but uncalibrated ({cal_detail}); falling back to full Manual Mode.")
+                    semi_enabled = False
+            else:
+                semi_enabled = False
+            if not semi_enabled:
+                wait_msg = (
+                    f"Turn {self.session['turn']}: Manual Mode — outgoing.txt ready (auto-copied to clipboard). "
+                    "Paste it into your chat, then copy the reply and press Ctrl+Alt+M (or click Manual Capture)."
+                )
+                self._pending_question = wait_msg
+                self._waiting_reason = "manual_mode_outgoing_ready"
+                self.log("INFO", wait_msg)
+                self._write_status(
+                    command="notify",
+                    message=wait_msg,
+                    bump_id=True,
+                    health="ready",
+                    health_detail=wait_msg,
+                )
+                return False, "manual_mode_outgoing_ready", State.BLOCKED_WAITING
+        busy_detail = f"Turn {self.session['turn']}: sending outgoing.txt to chat..."
         cmd_id = self._write_status(
             command=send_cmd,
             message=busy_detail,

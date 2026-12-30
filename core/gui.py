@@ -355,6 +355,8 @@ DEFAULT_EDITABLE_SETTINGS: dict[str, Any] = {
         "capture_timeout_sec": 240,
         "needs_attention_failures": 2,
         "auto_exit_on_finish": True,
+        "semi_manual": False,
+        "semi_manual_action": "paste_only",
     },
     "ahk": {
         "poll_interval_ms": 250,
@@ -487,6 +489,13 @@ def build_settings_update(base_settings: dict[str, Any], form_values: dict[str, 
     orch_out["capture_timeout_sec"] = _parse_int_field(orch_in.get("capture_timeout_sec"), "Capture Timeout (sec)", min_value=1)
     orch_out["needs_attention_failures"] = _parse_int_field(orch_in.get("needs_attention_failures"), "Needs Attention Failures", min_value=1)
     orch_out["auto_exit_on_finish"] = bool(orch_in.get("auto_exit_on_finish", True))
+    orch_out["semi_manual"] = bool(orch_in.get("semi_manual", False))
+    semi_action = str(orch_in.get("semi_manual_action", "paste_only")).strip().lower()
+    if semi_action not in ("paste_only", "paste_and_send", "full_cycle"):
+        raise ValueError(
+            f"Invalid semi_manual_action {semi_action!r}. Expected: paste_only, paste_and_send, or full_cycle."
+        )
+    orch_out["semi_manual_action"] = semi_action
 
     ahk_in = form_values.get("ahk") or {}
     ahk_out = updated.setdefault("ahk", {})
@@ -2577,6 +2586,8 @@ class NoKeyAgentGUI:
             "needs_attention_failures": tk.StringVar(value="2"),
         }
         self.app_orch_auto_exit_var = tk.BooleanVar(value=True)
+        self.app_orch_semi_manual_var = tk.BooleanVar(value=False)
+        self.app_orch_semi_manual_action_var = tk.StringVar(value="paste_only")
         self.app_ahk_vars: dict[str, Any] = {
             key: tk.StringVar(value=str(val))
             for key, val in DEFAULT_EDITABLE_SETTINGS["ahk"].items()
@@ -3465,6 +3476,47 @@ class NoKeyAgentGUI:
             clip_text = self.root.clipboard_get()
         except self.tk.TclError:
             clip_text = ""
+        if not strip_bom_and_invisible(clip_text).strip():
+            err = "Clipboard is empty. Copy the AI reply first, then click Manual Capture."
+            self.status_msg_var.set(err)
+            self._append_log("WARN", err)
+            self.messagebox.showwarning("Manual Capture", err)
+            return
+        running = bool(getattr(self.controller, "running", False))
+        cold_started = False
+        if not running:
+            task_text = self.task_text.get("1.0", self.tk.END).strip()
+            ws_raw = self.workspace_var.get().strip()
+            wf = WORKFLOW_LABEL_TO_KEY.get(self.workflow_var.get(), "do")
+            preset = self.mode_var.get().strip().lower()
+            skill = self._selected_skill()
+            skill_name = skill.name if skill is not None else None
+            use_mem = bool(self.use_memory_var.get())
+            manual_mode = bool(self.manual_mode_var.get())
+            try:
+                machine = self.controller.start_run(
+                    task_text,
+                    workspace_path=ws_raw or None,
+                    workflow=wf,
+                    mode=preset,
+                    skill_name=skill_name,
+                    model_id=self.active_model_id,
+                    use_memory=use_mem,
+                    auto_trigger=False,
+                    manual_mode=manual_mode,
+                )
+            except Exception as exc:
+                err = f"Could not cold-start run for Manual Capture: {exc}"
+                self.status_msg_var.set(err)
+                self._append_log("ERROR", err)
+                self.messagebox.showerror("Cannot Start Run", str(exc))
+                return
+            self.ws_boundary_var.set(str(machine.sandbox.root))
+            self.active_mode_var.set(effective_mode_label(wf, preset, skill))
+            self.state_var.set(State.ENTER.value)
+            self.turn_var.set(str(machine.session.get("turn", 0)))
+            self._set_running_ui(True)
+            cold_started = True
         res = self.controller.send_manual_capture_event(clip_text)
         if not res.get("ok"):
             err = str(res.get("error") or "Clipboard is empty.")
@@ -3472,12 +3524,10 @@ class NoKeyAgentGUI:
             self._append_log("WARN", err)
             self.messagebox.showwarning("Manual Capture", err)
             return
-        running = bool(getattr(self.controller, "is_running", False))
         msg = f"Manual capture sent ({res['chars']} chars)."
-        if not running:
-            msg += " Warning: no active run is currently polling ipc/ahk_event.json. Click Start first."
-            self._append_log("WARN", msg)
-        elif res.get("warn_no_brace"):
+        if cold_started:
+            msg += " Started run directly into process."
+        if res.get("warn_no_brace"):
             msg += " Warning: no '{' found in copied text."
             self._append_log("WARN", msg)
         else:
@@ -5011,6 +5061,30 @@ class NoKeyAgentGUI:
         orch_exit_chk.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
         _Tooltip(tk, orch_exit_chk, "Exit the CLI orchestrator automatically when the model calls finish (CLI mode).")
 
+        semi_chk = ttk.Checkbutton(
+            orch_frame,
+            text="Semi-manual mode (when calibrated)",
+            variable=self.app_orch_semi_manual_var,
+            command=self._update_semi_manual_enabled,
+        )
+        semi_chk.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        _Tooltip(
+            tk,
+            semi_chk,
+            "When Manual Mode is enabled and calibrated, let AHK automate part of the cycle. Falls back to full manual if uncalibrated.",
+        )
+
+        self.app_semi_action_label = ttk.Label(orch_frame, text="Action:")
+        self.app_semi_action_label.grid(row=3, column=0, sticky="w", padx=(20, 4), pady=(2, 0))
+        self.app_semi_action_combo = ttk.Combobox(
+            orch_frame,
+            textvariable=self.app_orch_semi_manual_action_var,
+            values=("paste_only", "paste_and_send", "full_cycle"),
+            state="readonly",
+            width=18,
+        )
+        self.app_semi_action_combo.grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 0))
+
         ahk_frame = ttk.LabelFrame(adv_tab, text="AHK Timing", padding=8)
         ahk_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         ahk_fields = [
@@ -5379,6 +5453,11 @@ class NoKeyAgentGUI:
                 str(orch.get(key, DEFAULT_EDITABLE_SETTINGS["orchestrator"][key]))
             )
         self.app_orch_auto_exit_var.set(bool(orch.get("auto_exit_on_finish", True)))
+        self.app_orch_semi_manual_var.set(bool(orch.get("semi_manual", False)))
+        self.app_orch_semi_manual_action_var.set(
+            str(orch.get("semi_manual_action", "paste_only"))
+        )
+        self._update_semi_manual_enabled()
 
         ahk = src.get("ahk") if isinstance(src.get("ahk"), dict) else {}
         for key, default_val in DEFAULT_EDITABLE_SETTINGS["ahk"].items():
@@ -5396,6 +5475,13 @@ class NoKeyAgentGUI:
         paths = src.get("paths") if isinstance(src.get("paths"), dict) else {}
         for key, var in self.app_paths_vars.items():
             var.set(str(paths.get(key, "")))
+
+    def _update_semi_manual_enabled(self) -> None:
+        enabled = bool(self.app_orch_semi_manual_var.get())
+        if getattr(self, "app_semi_action_combo", None) is not None:
+            self.app_semi_action_combo.configure(state="readonly" if enabled else self.tk.DISABLED)
+        if getattr(self, "app_semi_action_label", None) is not None:
+            self.app_semi_action_label.configure(state=self.tk.NORMAL if enabled else self.tk.DISABLED)
 
     def _update_max_turns_enabled(self) -> None:
         disabled = bool(self.app_ignore_max_turns_var.get())
@@ -5425,6 +5511,8 @@ class NoKeyAgentGUI:
             "orchestrator": {
                 **{k: v.get() for k, v in self.app_orch_vars.items()},
                 "auto_exit_on_finish": bool(self.app_orch_auto_exit_var.get()),
+                "semi_manual": bool(self.app_orch_semi_manual_var.get()),
+                "semi_manual_action": self.app_orch_semi_manual_action_var.get().strip().lower(),
             },
             "ahk": {
                 **{k: v.get() for k, v in self.app_ahk_vars.items()},

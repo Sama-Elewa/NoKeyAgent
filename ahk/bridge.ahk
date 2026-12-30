@@ -469,12 +469,13 @@ PollStatus() {
         return
     }
 
-    if (cmd = "send_and_capture" || cmd = "send_only") {
-        skipCopy := (cmd = "send_only")
+    if (cmd = "send_and_capture" || cmd = "send_only" || cmd = "paste_only") {
+        skipCopy := (cmd = "send_only" || cmd = "paste_only")
+        skipSend := (cmd = "paste_only")
         gBusy := true
         SetTimer(PollStatus, 0)
         try {
-            HandleSendAndCapture(cmdId, st.Get("state", "process"), Integer(st.Get("turn", 0)), skipCopy)
+            HandleSendAndCapture(cmdId, st.Get("state", "process"), Integer(st.Get("turn", 0)), skipCopy, skipSend)
         } finally {
             gBusy := false
             gLastHealthCheck := A_TickCount
@@ -561,7 +562,7 @@ HandleTestCopy(cmdId, stateName, turnNum) {
     }
 }
 
-HandleSendAndCapture(cmdId, stateName, turnNum, skipCopy := false) {
+HandleSendAndCapture(cmdId, stateName, turnNum, skipCopy := false, skipSend := false) {
     global gCfg, gCancelCapture, OUTGOING_PATH, INCOMING_PATH, gHealth, gHealthDetail, gConsecFailures, gProfileError
     gCancelCapture := false
 
@@ -628,6 +629,14 @@ HandleSendAndCapture(cmdId, stateName, turnNum, skipCopy := false) {
         Sleep(gCfg["paste_settle_ms"])
         if (gCancelCapture)
             return
+
+        if (skipSend) {
+            gConsecFailures := 0
+            gHealth := "ready"
+            gHealthDetail := "Turn " . turnNum . ": pasted outgoing.txt (Semi-manual Mode). Send manually, copy reply, then press Ctrl+Alt+M."
+            WriteAhkStatus(stateName, turnNum, "send_done", cmdId, "Pasted outgoing.txt (Semi-manual Mode).", "ready", gHealthDetail)
+            return
+        }
 
         if (gCfg["send_method"] = "ctrl_enter") {
 		    ; Send("^{Enter}")
